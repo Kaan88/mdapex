@@ -1,0 +1,10 @@
+/target/
+# SteelSeries' own device definitions (decrypted locally). Never commit.
+/reference/
+# Raw USB captures, markers and profile dumps: personal data. Never commit.
+/captures/
+*.pcap
+*.pcapng
+*.bin
+# Local test fixtures copied from captures
+/fixtures/local/

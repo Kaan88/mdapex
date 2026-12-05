@@ -1,0 +1,366 @@
+# Design: a Rust replacement for SteelSeries GG (Apex Pro TKL 2022, 1038:1628, Windows 11)
+
+Status: design only. No crate exists yet. Read `REVIEW.md` first; this design assumes its
+corrections (100 mapping entries, request/reply on every output report, `90` = firmware version,
+the file-id danger).
+
+## 1. Goal and scope
+
+The user stops running GG. One keyboard, one OS.
+
+| Feature | Mechanism | Confidence today |
+|---|---|---|
+| Profile read / backup (5 slots) | `83` flash-file read | 📄 request known, reply framing unverified |
+| Profile write | `02` erase, 25 x `03`, `B1` | ✅ captured (slot 1) |
+| Profile switch | `B2 <idx>` | ✅ slot 1; others 📄 |
+| Key remap, normal + meta layer | fields in the profile blob | ✅ normal layer; meta 📄 |
+| Per-key actuation | blob fields + live `38 61` layer 0 | ✅ |
+| Dual actuation | blob (`multi_actuation`) + live `38 61` layer 2 | 📄 |
+| Rapid trigger / release mode | blob + live `38 62`, `38 65` | 📄 |
+| Rapid tap (SOCD) | blob + live `38 66`, `38 67` | 📄 |
+| Profile name | blob bytes 4..28 | ✅ (read from capture) |
+| OLED image stored in profile | blob bytes 2010..2650 (and `38 83`) | ✅ format decoded from capture |
+| OLED live image / GIF | `1F 81`, `1F 82` | 📄 |
+| Per-key RGB | `40` direct write, `41` clear | 📄, and see 9.3: it is not persistent |
+
+Out of scope, permanently: firmware update, the bootloader (PID `0x1629`), region write (`75`),
+GameSense, Prism sync with other devices, macros recording (macro bytes are preserved, not
+edited, in v1).
+
+## 2. Workspace layout
+
+```
+steel_gg/
+  Cargo.toml                 workspace
+  crates/
+    apex-proto/              pure data. no I/O, no HID, no UI. #![forbid(unsafe_code)]
+    apex-device/             transport + sessions + safety. depends on apex-proto, hidapi
+    apex-cli/                `apexctl` binary. depends on apex-device
+    apex-gui/                window + tray. depends on apex-device, mdshared-ui, mdshared-app
+  captures/  reference/  tools/     as now; blobs become test fixtures
+```
+
+Dependency rule: `apex-proto` and `apex-device` never depend on anything from `mdshared-*`, and
+nothing below `apex-gui` knows a window exists. The CLI and the GUI are two front ends of the same
+library and must stay interchangeable.
+
+### apex-proto (everything testable without a keyboard)
+- `profile`: the 12324-byte blob as a typed view (section 4), CRC, validation.
+- `keys`: the 100-entry firmware-index <-> HID table, analog / mechanical / OLED-key classes,
+  key names, and the physical layout (positions from the Prism table) for the GUI.
+- `actuation`: the 40-level `(l, h)` table both ways, including the legacy `(46,50)` pair and the
+  `(62,57) -> (52,57)` replacement. No formula.
+- `command`: builders that return fixed-size report payloads (`[u8; 64]`, `[u8; 644]`) and
+  parsers for replies. Pure functions, golden-tested against bytes from the pcaps.
+- `oled`: 128x40 1-bpp frame type, RGBA/luma -> frame (threshold, Floyd-Steinberg), frame -> RGBA.
+- `flash`: `FileId` (closed enum, section 5), chunk iterator (500-byte chunks, `0xFF` tail to
+  12500), reassembly.
+
+### apex-device
+- `Transport` trait: `output(&[u8; 64]) -> Result<[u8; 64]>` (send and read the matching reply),
+  `set_feature(&[u8; 644])`, `get_feature() -> [u8; 644]`. Implementations: `HidTransport`
+  (real), `MockTransport` (a small firmware model: flash files, replies, fault injection),
+  `RecordingTransport` (wraps another, logs every report to a file; the log is the dry-run
+  output and the bug-report format).
+- `Keyboard`: open, identify, the typed operations, pacing, timeouts.
+- `backup`: the on-disk store.
+- `guard`: the write gate (section 5).
+
+### apex-cli
+`apexctl info | backup | restore | profile show|diff|set-name|activate | remap | actuation |
+rapid-trigger | rapid-tap | oled | rgb | raw-log`. Every mutating command takes `--dry-run`; every
+command that touches a slot's flash additionally requires `--write-slot <n>`.
+
+## 3. HID on Windows
+
+### Crate choice
+**`hidapi` 2.x with the `windows-native` feature**, behind the `Transport` trait.
+
+- `windows-native` is a pure-Rust backend over `HidD_*` / `SetupDi*`: no C build, no vendored
+  hidapi DLL. It reports `usage_page`, `usage` and `interface_number` per top-level collection,
+  which is exactly the selection key needed.
+- Rejected: `nusb` / `rusb` (need WinUSB bound to the interface; replacing the HID driver on a
+  keyboard is a non-starter), `async-hid` (async runtime for a device that is strictly
+  request/reply, younger), raw `windows-sys` calls written by hand (about 300 lines of unsafe;
+  keep as the fallback if hidapi misbehaves with the 645-byte feature report, since the trait
+  makes the swap local).
+
+### Selecting the interface
+Enumerate VID `0x1038`, PID `0x1628`, keep the entry with `usage_page == 0xFFC0 && usage == 0x0001`.
+Cross-check `interface_number == 1`; on mismatch, refuse and print what was found. Never fall
+back to "the first interface that opens". The event collection `0xFFC1 / 0x0001` is opened
+separately and read-only (section 9.4). If PID `0x1629` is present, report "keyboard is in
+bootloader mode" and exit; there is no code path that opens it.
+
+### Report sizes and report ID 0
+- Output: buffer of **65** bytes, `buf[0] = 0`, then 64 payload bytes -> `write()`. Windows sends
+  it as SET_REPORT(Output) over the control pipe, which is what GG does.
+- Reply: `read_timeout()` into 65 bytes. With unnumbered reports hidapi on Windows is expected
+  to drop the leading zero, so the command echo should be `buf[0]`; this is from memory of
+  hidapi's behaviour, not verified, and M1 pins it down with `90`. Match the echo byte; discard and log anything else (bounded: at most 4 strays).
+- Feature: buffer of **645** bytes, `buf[0] = 0`, always the full length (Windows rejects short
+  feature buffers) -> `send_feature_report()`. Read: `get_feature_report()` with `buf[0] = 0`.
+- At open, compare the collection's `FeatureReportByteLength` (645) and
+  `OutputReportByteLength` / `InputReportByteLength` (65) where the backend exposes them; if it
+  does not, the first `90` round trip is the check.
+
+### Pacing and timeouts (from the descriptor's HIDCONFIG and the capture)
+- 15 ms between feature reports during flash I/O (GG: 13 configured, ~16 observed).
+- Erase reply: wait up to 5000 ms (observed 130 ms). Other replies: 500 ms.
+- 10 ms between ordinary commands. Live OLED frames: at most 10 per second.
+- One thread owns the handle. No concurrent access, ever.
+
+## 4. Profile (de)serialization
+
+**Decision: the profile is its bytes.** `Profile` owns a `Box<[u8; 12324]>` and is never rebuilt
+from fields. Reading a field decodes at a constant offset; writing a field patches those bytes.
+Everything not understood (reserved padding, macro data, GUID, lighting fields, future firmware
+additions inside known sizes) round-trips by construction, and "what will this write change" is
+a byte diff.
+
+Implementation: **`zerocopy` 0.8** over a `#[repr(C, packed)]` struct whose members are only
+`u8`, `[u8; N]`, `zerocopy::little_endian::U32` and nested structs of the same kind, deriving
+`FromBytes`, `IntoBytes`, `KnownLayout`, `Immutable`, `Unaligned`. `Profile::view(&self) ->
+&ProfileV8` and `view_mut` are then safe casts with no copying.
+
+- `const _: () = assert!(size_of::<ProfileV8>() == 12324);` plus `offset_of!` asserts for every
+  field against the table in `REVIEW.md` (button_mappings 80, meta 580, device schema 1080,
+  sensitivity 1084 / 1154, multi-actuation 1306, oled 2010, rapid_tap 2650, macros 2704, guid
+  12304, crc 12320). A wrong array length fails the build, not the keyboard.
+- Why not `binrw`: it parses into an owned value and writes it back; identity is a property to
+  be tested instead of guaranteed, and it is a far larger dependency. Why not hand-rolled
+  offsets: fine, and the fallback if a dependency is unwanted, but the compile-time size and
+  offset checks are the point.
+- On top of the raw view, a small typed API: `name()`, `set_name()` (printable ASCII 0x20..0x7E,
+  24 bytes, zero padded, as GG does), `mapping(Layer, Key)`, `actuation(Key) -> Level`,
+  `release_mode(Key)`, `rapid_tap()`, `oled()`, etc. Keys are addressed by a `Key` newtype that
+  can only be made from the table, so an index >= 70 cannot reach an analog-only array.
+- `Profile::parse(bytes)` validates before returning: length, CRC, `schema == 3`,
+  `device_profile_schema == 8`, zero padding where the struct says padding, the six OLED-key
+  mappings present. Failure is an error value carrying the raw bytes, so a damaged slot can
+  still be backed up.
+- `Profile::seal()` recomputes the CRC; the chunker appends the `0xFF` tail.
+- Setters that touch derived fields keep them consistent, as GG's converter does: changing a
+  meta-layer mapping updates `meta_keys_phys_hids_msk`; the last six `button_mappings` are
+  read-only.
+
+## 5. Safety design
+
+Layered so that no single bug reaches flash.
+
+1. **Types.** `FileId` is `enum { Slot0 = 0x80, .., Slot4 = 0x84 }`. The filesystem byte is the
+   constant `0x01` inside the builders. No public function takes a raw file id or a raw command
+   byte. There is no `raw_send` in the library; the CLI's debugging aid is a log reader, not a
+   sender. `fw_update`, `75` and anything addressed to PID `0x1629` are not implemented at all,
+   and a unit test greps the command module's opcode list against a deny-list (`0x75`, file ids
+   below `0x80`).
+2. **Identity gate at open.** VID/PID, usage page, interface number, then `90`. Firmware must be
+   on an allow-list (start: `1.19.7`); otherwise the session is read-only unless
+   `--allow-unknown-firmware` is given, and writes additionally require the slot read back to
+   parse as schema 3 / 8.
+3. **Exclusivity.** If `SteelSeriesGG*.exe`, `SteelSeriesEngine*.exe` or
+   `SteelSeriesPrism*.exe` is running, mutating commands refuse with the process name. A named
+   mutex makes the CLI and the GUI exclude each other.
+4. **Read-modify-write only.** A write always starts from the slot's current bytes read in the
+   same session. There is no "build a profile from defaults" path in v1.
+5. **Backup before any write.** The first mutating command of a session reads all five slots
+   and stores them, before sending anything else:
+   `%APPDATA%\apexctl\backups\<serial-or-guid>\<UTC timestamp>\slot<n>.bin` plus a
+   `manifest.txt` (firmware, CRCs, tool version). Files are written atomically and read back.
+   A write is refused if the backup of that slot did not verify. Backups are never deleted by
+   the tool. Blobs that fail validation are saved too, marked as such.
+6. **Pre-flight on the new blob.** Parse it again from its own bytes (CRC, schemas, padding);
+   diff against the current blob and check the diff is confined to the byte ranges the
+   requested operation owns (a rename may touch 4..28 and 12320..12324 and nothing else).
+   Print the diff as field names.
+7. **Explicit consent.** Flash writes need `--write-slot <n>` naming the slot; without it the
+   command stops after printing the diff. `--dry-run` goes further and uses the recording
+   transport so nothing at all is sent. The GUI's equivalent is a confirmation sheet showing
+   the same field diff.
+8. **The write itself**, exactly GG's sequence: `02 01 <id>` (wait for `02 00`), 25 chunks of
+   500 at 15 ms, `B1 <idx>` (require `B1 00 ..`). Then, beyond GG: read the slot back with `83`
+   and compare all 12324 bytes.
+9. **Recovery.** On any failure after the erase: retry the same blob up to twice; then write the
+   verified backup of that slot; then stop, leave the session read-only and print the backup
+   path and the exact restore command. `B2` and `34 00` are sent only after a verified write.
+10. **Flash wear.** Tweaking uses live commands (volatile); saving is a separate, explicit act.
+    The GUI never saves on a slider drag.
+
+Residual risk, stated plainly: a power cut between erase and the last chunk leaves the slot
+empty. The firmware evidently tolerates invalid slots (that is what `B1` validation is for) and
+the backup restores it, but that tolerance is an assumption until M4 observes it.
+
+## 6. Session model
+
+Two kinds of change, kept apart in the API:
+
+- **Live** (`38 61/62/65/66/67`, `36`, `35`, `3C`, `1F 81`, `40`): take effect now, lost on
+  profile reload or power cycle. `34 01` marks the active profile volatile first (as GG's
+  `post_deploy_onboard` does for a non-slot deploy). `B2 <active>` is the universal undo.
+- **Persistent**: the slot rewrite of section 5, followed by `B2 <idx>` and `34 00`.
+
+The library holds a `Draft` (a `Profile` clone plus the base it came from). Front ends edit the
+draft; `preview()` pushes the difference as live commands where one exists; `save(slot)` runs
+the gated write. For v1 a feature whose live command is unverified is simply save-only.
+
+## 7. GUI on markdown-shared-rs
+
+Toolkit: https://github.com/Kaan88/markdown-shared-rs (MIT), pinned by commit in
+`apex-gui/Cargo.toml` as its docs require (read at `c7c302a`):
+
+```toml
+mdshared-ui  = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "<commit>", features = ["host"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "<commit>" }
+```
+
+Only `apex-gui` names these. For work on both sides at once, a local `[patch]` to a checkout, as
+AGENTS.md describes. No edits to the toolkit from this repository.
+
+### What the toolkit already provides, and where it is used
+
+| Need | Toolkit piece |
+|---|---|
+| The window, loop, damage, timers | `mdshared_ui::host` (`host::run(Config, app)`, `trait App { type Message; start, event, draw, message, timer_fired }`); title row from `chrome` |
+| Pages (Keys, Actuation, Rapid trigger, Rapid tap, Lighting, OLED, Profiles) | `segments::draw_selector` (tab strip) or `rail` |
+| Per-page option forms | `settings::Form::inline` with `Row::toggle / choice / number / text / action`, `show_as_slider`, `show_as_segments`, `show_as_dropdown`, `set_disabled(id, reason)`, `set_status` |
+| Actuation level 0.1..4.0 mm | `slider::Slider::new(1.0, 40.0, v).step()`; `controls::number::NumberField` beside it |
+| Release mode, rapid-tap mode | `dropdown::Dropdown`, `toggle::Toggle`, `controls::checkbox` |
+| Profile slots list (5 rows, name, active mark, actions) | `rows::Rows` + `select::Selection`, or a settings list row with `RowControls` |
+| Key colour | `colour_picker::Picker` (with `confirmation_flyout`), swatches via `show_as_swatches` |
+| Profile name | `controls::field::FramedField` / `textfield::FieldInput` |
+| Write confirmation with a field diff | `overlay` dialog pieces + `propgrid` |
+| Results and errors | `overlay` rich toasts (`Bubble::toast_with`), `infobar` for "GG is running" / "read-only" |
+| Progress of a slot read or write | `slider::draw_progress`, `stepper` (erase, write, validate, verify) |
+| HID thread | `mdshared_app::job::Job::start(wake, work)` for one-shot operations; a long-lived device thread with a channel in, and `host::Proxy::send` as the wake out, for the session |
+| App settings (window place, last page, backup folder, start in tray) | `mdshared_app::settings` (`read`, `Writer`, `write_atomic`), `window_state` |
+| One instance | `mdshared_app::single_mutex::acquire(app_id)` (Windows, no socket), `bring_forward` |
+| Tray, later | `mdshared_ui::tray::Tray`, with the host's `Cx::hide_window` / `show_window` and `Config::release_when_hidden(true)` |
+| OLED image file decoding | `mdshared_text::image::decode` (PNG, JPEG), `Image::scaled_to_fit` |
+| Keyboard focus and Tab order | `focus::Focus` |
+| Layout | `layout::Flex`, `splitter` |
+
+Correction to the brief: a colour picker does **not** need to be written; `colour_picker` exists.
+So do the tray, the toggle and the dropdown.
+
+### Threading
+The UI thread never touches HID. `apex-gui` owns one device thread holding the `Keyboard`.
+Requests go in over an `mpsc` channel as an enum (`ReadAll`, `Preview(Draft)`, `Save { slot,
+blob }`, `Activate(n)`, `OledFrame`, ...); results come back as `App::Message` through
+`Proxy::send`. Live previews are coalesced on the device thread (latest wins) so a slider drag
+sends at most one report per 30 ms. The device thread also owns the safety gate; the GUI cannot
+bypass it because it has no other way to reach the handle.
+
+### Widgets the toolkit lacks
+
+| Widget | What it is | Where it belongs |
+|---|---|---|
+| **Key map** | Irregular key rectangles (1u, 1.25u, 2.25u, 6.25u ...), a label and a fill per key, hover, focus ring, single / Ctrl / Shift / rubber-band selection, arrow-key navigation by geometry. `grid::Grid` cannot do it: its cells are one size. | **Upstream candidate**, as a general "cells at given rectangles" model: `Cells::new(&[Rect])` with `hit`, `nav(cursor, Nav)` by nearest neighbour, `band(rect) -> ranges`, reusing `select::Selection`. That is a painter-free model another application could use (a seat map, a pad grid, a calendar), which is NEW-MODULE.md's test. The *keyboard* part (which HID code sits where, ISO/ANSI variants, legends) is application data and stays in `apex-proto::keys`. Build it in `apex-gui` first, in the toolkit's shape (model with pure questions and events that return outcomes, `draw_*` free functions, logical pixels, colours from `Palette`), and propose it upstream once it has settled; the owner decides. |
+| **OLED preview / 1-bpp editor** | 128x40 shown at an integer zoom with crisp pixels, optional pencil / erase, threshold and dither controls. | **Application.** NEW-MODULE.md: "something an application needs and no other could use stays in the application". Drawing is `Painter::image` on an RGBA buffer the app has already scaled by an integer factor with nearest-neighbour (do not rely on the painter's scaler for sharp pixels; unverified which filter it uses). If a second app ever wants a zoomed pixel grid, the model (`PixelGrid`: cell at point, drag strokes) is the part to offer. |
+| **GIF decoding** | Frames and delays for OLED animation. | Not in the toolkit (`mdshared_text::image` is PNG and JPEG). Use the `gif` crate in `apex-gui` (or behind a feature in `apex-cli`), outside the toolkit's dependency rules. Not an upstream item unless the owner wants animated pictures there. |
+| **Range slider with two thumbs** | Dual actuation: first and second point on one travel bar. | Two `Slider`s stacked is enough for v1. A two-thumb slider is a plausible upstream addition ("add, do not change": a new `RangeSlider` beside `Slider`); low priority. |
+| **Travel meter** | Live key depth, if the firmware ever exposes it. | Not needed; no such report is known. `meter` exists if it is. |
+| **Global hotkey / start with Windows** | Tray-app conveniences. | Not found in the catalogue. Application code (a registry Run key, `RegisterHotKey`) unless upstream wants them in `mdshared-app`. |
+
+Upstream work, if any, follows NEW-MODULE.md in full: catalogue entry, `//!` and `///` docs,
+tests for every public function including empty and NaN input, pixel tests in both palettes,
+no new dependency, no changed signature.
+
+### Page sketch
+- Title row: profile selector (5 slots, active marked), "Save to slot" (primary button, opens
+  the diff sheet), "Revert" (`B2`), device status chip (firmware, read-only reason).
+- Keys / Actuation / Rapid trigger / Lighting: key map on top, an inline `settings::Form` for
+  the selection below. Fill colour of a key encodes the page's value (actuation depth as a
+  ramp, release mode as categories, the RGB colour itself).
+- Rapid tap: ten pair rows (two key pickers, mode dropdown, "report both" checkbox), one enable.
+- OLED: preview, file picker, dither controls, "Show now" (`1F 81`), "Store in profile".
+- Profiles: slots with name, GUID, CRC state; Backup now, Restore from backup, Export, Import.
+
+## 8. Milestones
+
+Each step is testable on its own and adds the least new risk. A step is done when its check
+passes; nothing in a later step is attempted before.
+
+| # | What | Sends to keyboard | Check |
+|---|---|---|---|
+| **M0** | `apex-proto`: profile view, CRC, key table, actuation table, OLED codec, command builders, chunker | nothing | All 5 captured blobs parse, CRC matches, re-seal is byte-identical; the diffs decode to "A -> B", "A -> C", "A 1.8 -> 2.0 -> 1.0"; chunking a blob reproduces the 25 captured `03` reports byte for byte; OLED bytes 2010..2650 render to the known picture; `38 61` builder reproduces batch2 frames 25 and 121 |
+| **M0.5** | `MockTransport` + `apex-device` logic against it, including fault injection (failure after erase, corrupt chunk, stray reply) | nothing | Recovery path restores the backup in every injected failure |
+| **C1** | Capture (user runs it, not the tool): start capture, **re-plug the keyboard**, launch GG, let it load, quit GG | n/a | Gives HID descriptors, `83` reply framing, all five slots as ground truth, `F2` / `F5` / `90` at init |
+| **M1** | Open + identify: enumerate, select 0xFFC0, `90`, `F2`, `F5` | 3 output reports, all read-only queries GG itself sends | Prints `1.19.7`, layout id, region; reply framing as in C1; GG-running check works |
+| **M2** | Read all five slots with `83`; `apexctl backup` | 125 feature set/get pairs, read-only | Every slot passes CRC and schema checks; slot 1 equals C1's blob (and `batch2 save1` if untouched since); two consecutive backups are identical |
+| **M3** | Volatile, no flash: `B2 <active>` (reload), `34`, live actuation `38 61` layer 0 | commands GG was captured sending | Key A actuates at the new depth; `B2` restores it; a re-read of all slots is unchanged |
+| **M3b** | Volatile, uncaptured: `1F 81` / `1F 82` OLED, `40` / `41` RGB | 📄 commands, RAM only | Picture appears with correct orientation; `1F 82` returns to the profile image; one key lights; `41` clears; slots unchanged |
+| **M4** | First flash write: **identity rewrite** of one slot (the bytes just read), full gate, read-back | erase + 25 chunks + `B1` | Read-back equals the backup; the other four slots unchanged; keyboard behaves the same. Then the smallest real change: rename, verify, rename back |
+| **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
+| **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged |
+| **M7** | `apex-gui` on `mdshared-ui::host`: read-only first (shows what M2 reads), then editing with preview, then save with the diff sheet | as the library | Same checks as the CLI; a pulled cable mid-operation is reported, not hung |
+| **M8** | Tray, event collection 0xFFC1 (profile switched on the keyboard, on-keyboard actuation changes), GIF playback, RGB daemon | as above | GG stays closed for a week of normal use |
+
+M4 notes: choose the slot the user cares about least; keep GG installed until M5 is finished,
+since GG can always rewrite a slot from its own copy of the configuration. Whether a slot other
+than the active one can be written without activating it is unknown (GG was only seen writing
+the active slot 1); the identity rewrite of the **active** slot is the path with capture
+evidence, so do that one first.
+
+## 9. Open questions
+
+### Need a capture (zero hardware risk; do these first)
+1. **C1, GG start-up with a re-plug**: `83` reply layout (expected `83 <err> <500 bytes>` after
+   the report ID), whether GG reads with GET_REPORT(feature), the HID report descriptors,
+   the meaning of `F2` / `F5` replies on this unit.
+2. **C2, one setting per capture in GG**, each saved to the slot: release mode on one key,
+   rapid-trigger sensitivity, rapid tap pair + enable, dual actuation on one key with a second
+   binding, a meta-layer binding, a profile rename, an OLED image, switching to slots 0, 2, 3, 4,
+   and saving to a non-active slot. Confirms the blob fields and shows whether GG sends the live
+   commands (`36`, `38 62..67`) or only rewrites the slot, as it did for remaps.
+3. **Lighting.** Set a static per-key colour in GG's Prism, apply, then quit GG and see what the
+   keyboard does. Capture the apply. See 9.3.
+4. Which GG version the decrypted descriptors came from (firmware is 1.19.7, descriptor says
+   1.19.5).
+
+### Need a hardware test (after the captures)
+5. `B1` reply bytes 2..3 (`01 01`): provoke nothing; just record them for other slots at M4.
+6. Behaviour of an invalid slot (what `B1` answers, what `B2` does). Do not provoke on purpose;
+   only observe if a write ever fails.
+7. `1F 81` bit order and whether a direct image persists until `1F 82` or times out.
+8. `40`: whether colours hold until `41` or decay without a keep-alive, and the maximum key
+   count per report (91 keys x 4 + 2 = 366 bytes fits in 644).
+9. Whether live commands require `34 01` first, and what `34` changes that is observable.
+10. hidapi specifics: where the command echo lands in the read buffer with report ID 0.
+
+### 9.3 Per-key RGB without GG: a real gap
+The onboard profile struct has **no per-key colour field**. `lighting_profile` holds only the
+lock-key and meta-key colours, a mask and a dimmer. `40` is a direct (host-driven) write, and
+GG's converter writes fixed lighting defaults into every profile. So either (a) the firmware
+stores Prism lighting somewhere not described in these four files (the Prism / "individually
+lit keyboard" descriptors are the place to look), or (b) per-key lighting only exists while a
+host streams it. Until capture 3 answers this, plan for (b): per-key RGB is a feature of the
+tray app (M8), which re-sends `40` after resume, re-plug and profile switch, and `41` on exit.
+State this limit in the UI.
+
+### 9.4 Event collection
+`(sync-interface 0xffc1 0x0001 4)`: the keyboard pushes events (byte 1: `02` profile switched,
+`03` macro recorded, `0D` release mode, `0F` actuation, `11` rapid tap) on a second vendor
+collection. Needed for the tray app to follow changes made with the OLED menu; without it the
+GUI's draft can go stale. What the `4` means (interface number or report length) comes from
+C1's descriptors. Read-only; safe to open at M1 and log.
+
+## 10. Top decisions, in one place
+
+1. Four crates: `apex-proto` (pure), `apex-device` (HID + safety), `apex-cli`, `apex-gui`. UI
+   dependencies only in the last.
+2. `hidapi` with `windows-native`, behind a `Transport` trait with mock and recording
+   implementations. Select by usage page 0xFFC0 / usage 1, cross-check interface 1. 65- and
+   645-byte buffers with a leading zero.
+3. Every output report is a request/reply call; feature writes are paced at 15 ms.
+4. The profile is its 12324 bytes, viewed through a `zerocopy` packed struct with compile-time
+   size and offset asserts; edits patch bytes in place.
+5. File ids are a closed enum of the five slots; no raw-send API; no firmware, bootloader or
+   region code exists.
+6. Writes: backup of all five slots, read-modify-write, diff confined to the operation's byte
+   ranges, explicit slot flag, GG's exact sequence, full read-back, automatic restore.
+7. Live commands for preview, slot write as a separate explicit save.
+8. Order of work: offline against the captured blobs, then a start-up capture, then read-only
+   on hardware, then volatile commands, then an identity rewrite, then features.
+9. GUI on `mdshared-ui::host` + `mdshared-app`; one device thread; the key map is built in the
+   app in the toolkit's model/draw shape and offered upstream as a generic rect-cells model; the
+   OLED editor stays in the app.
