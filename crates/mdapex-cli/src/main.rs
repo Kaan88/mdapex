@@ -1,0 +1,84 @@
+//! `mdapex`: command-line tool for the SteelSeries Apex Pro TKL (2022). Read-only for now: it
+//! identifies the keyboard, backs up the five onboard profiles and shows what is in them.
+
+mod dump;
+mod show;
+mod time;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use mdapex_device::{HidTransport, Keyboard, guard};
+
+#[derive(Parser)]
+#[command(name = "mdapex", version, about = "Apex Pro TKL (2022) tool. Read-only: nothing is written to the keyboard.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Firmware version, layout and region.
+    Info,
+    /// Read all five onboard profiles into a backup folder (slot0.bin .. slot4.bin + manifest.txt).
+    Dump {
+        /// Folder to write to (default: %APPDATA%\mdapex\backups\<UTC timestamp>). Must not
+        /// already contain slot files.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Show a profile: name, remaps, actuation, optionally the OLED image.
+    Show {
+        /// A slot dump (12500 bytes) or bare profile (12324 bytes).
+        #[arg(required_unless_present = "slot", conflicts_with = "slot")]
+        file: Option<PathBuf>,
+        /// Read slot N (0..4) from the keyboard instead.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..5))]
+        slot: Option<u8>,
+        /// Also draw the profile's OLED image.
+        #[arg(long)]
+        oled: bool,
+    },
+}
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Open the keyboard, warning (not refusing: everything here is read-only) when SteelSeries
+/// software is running, since its traffic can interleave with ours.
+fn open() -> Result<Keyboard<HidTransport>> {
+    match guard::steelseries_processes() {
+        Some(p) if !p.is_empty() => eprintln!(
+            "warning: {} running; reads usually work, but its traffic can mix with ours",
+            p.join(", ")
+        ),
+        Some(_) => {}
+        None => eprintln!("warning: could not list processes to check for SteelSeries GG"),
+    }
+    Ok(Keyboard::open()?)
+}
+
+fn info() -> Result<()> {
+    let mut kb = open()?;
+    println!("firmware {}", kb.firmware_version()?);
+    println!("layout   {}", kb.layout()?);
+    println!("region   {}", kb.region()?);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let r = match cli.command {
+        Command::Info => info(),
+        Command::Dump { out } => dump::run(out),
+        Command::Show { file, slot, oled } => show::run(file, slot, oled),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

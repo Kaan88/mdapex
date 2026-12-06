@@ -5,7 +5,7 @@ A small, open replacement for SteelSeries GG for the **Apex Pro TKL (2022)** key
 configure the keyboard: key remaps, per-key actuation, rapid trigger, rapid tap, onboard profiles,
 per-key RGB and the OLED.
 
-**Status: early.** The protocol is documented, and a read-only library and CLI are being built.
+**Status: early.** The protocol is documented. A read-only library and CLI (`mdapex info`, `mdapex dump`, `mdapex show`) work on the keyboard.
 Nothing in this repository writes to a keyboard yet.
 
 - [PROTOCOL.md](PROTOCOL.md): the USB protocol (what's confirmed by capture and what isn't yet)
