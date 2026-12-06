@@ -1,0 +1,10 @@
+[package]
+name = "mdapex-proto"
+description = "Apex Pro TKL (2022) protocol data: profile layout, CRC, key and actuation tables, command builders. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zerocopy.workspace = true
