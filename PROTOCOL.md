@@ -55,6 +55,24 @@ Profile save sequence (✅). Only `02`→`03`×25→`B1` is the descriptor's `wr
 Reply framing: every reply seen is `<command> <status> <payload>` (`B1 00 01 01`, `B2 00 01`,
 `F5 00 01`, `1F 00 82`). What the payload byte means differs per command; do not assume.
 
+## Events (usage page 0xFFC1, interface 4) ✅
+64-byte input reports, which arrive without any enabling command. Every open handle gets a copy,
+so mdapex can listen while GG runs (`cargo run -p mdapex-device --example listen`, read-only).
+Seen while settings were changed from the OLED menu:
+- `0F <h> <l> f0 ff ff ff ff fd ff 03 …`: actuation changed to the level whose `(l h)` pair is in
+  the table below. The values seen are exact table pairs, from 1.0 mm (`15 12`) down to 0.1 mm (`05 05`), so this is the
+  **setting**, not a live key depth.
+- `0D <mode> f0 ff …` followed by `0D <n>`: rapid trigger toggled from the OLED menu (the user confirmed it). Seen
+  as `0D 02` + `0D 04` and `0D 00` + `0D 03`.
+- `07 01`: seen once, around leaving the menu. Meaning unknown.
+- No reports while a key was pressed on the OLED screen: **the keyboard does not stream key depth**.
+- GG's own `90` reply also appeared on the `0xFFC0` handle, so replies are shared too. This is why
+  stray-reply handling matters.
+- **GG writes OLED-menu changes to flash by itself.** About 20 s after the menu changes, the `0xFFC0`
+  handle showed `02` → `B1 00 01 01` → `B2 00 01` → `34` → `90`, a full slot save. Slot 1
+  then held the new actuation values. A tool that is open while GG runs can see its profile
+  change under it.
+
 ## Actuation ✅
 - Each key is a `(hid, h, l)` triple. The level is `n × 0.1 mm`, n = 1…40, looked up from the `(l h)` pair table in
   `apex_pro_tkl_2022.txt` (`hall-thresholds-to-actuation-alist`).

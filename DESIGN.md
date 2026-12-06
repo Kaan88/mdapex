@@ -345,6 +345,24 @@ collection. Needed for the tray app to follow changes made with the OLED menu; w
 GUI's draft can go stale. What the `4` means (interface number or report length) comes from
 C1's descriptors. Read-only; safe to open at M1 and log.
 
+### 9.5 Future idea (not a milestone): analog input like Wooting
+No GG descriptor for any Apex Pro model has a command that reads key depth; every per-key
+command only writes. But the OLED actuation screen in the onboard settings shows the level as
+you press a key, so the firmware tracks depth live. It just doesn't send it over USB, as far as we know.
+Options, cheapest first:
+1. ~~**Probe (read-only, zero risk)**~~ **done 2026-12-06, negative:** the `0xFFC1` collection
+   sends `0F` only when the actuation *setting* changes, as exact table pairs; nothing comes while a
+   key moves (PROTOCOL "Events"). No live depth over USB.
+2. **Three-level analog:** main and second actuation points (`second_actuation_thresholds`)
+   send different key codes, and a tray app turns them into a virtual gamepad (ViGEmBus or
+   vJoy). Gives off, half or full with no added latency.
+3. **Threshold sweep:** binary-search every key's depth in parallel with volatile `38 61`
+   writes. Gives about 0.1 mm resolution at roughly 10–20 Hz. Unknowns: does a newly set threshold
+   fire for a key already held past it? The probe key events must be swallowed. Can the bus
+   take the load? RAM only, but still a write, so it needs a Fable review.
+4. **Not recommended:** hunting for hidden debug opcodes next to the flash erase/write opcodes,
+   or writing custom STM32 firmware. Both carry real brick risk.
+
 ## 10. Top decisions, in one place
 
 1. Four crates: `apex-proto` (pure), `apex-device` (HID + safety), `apex-cli`, `apex-gui`. UI
