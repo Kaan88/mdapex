@@ -4,9 +4,14 @@ use mdapex_proto::command::{FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 
 use crate::{Error, Result};
 
+pub(crate) mod sealed {
+    /// Only this crate's transports ([`crate::HidTransport`], [`crate::MockTransport`]) exist.
+    pub trait Sealed {}
+}
+
 /// Moves reports to and from the keyboard's configuration interface. Payloads never include the
-/// report ID; implementations add and remove it.
-pub trait Transport {
+/// report ID; implementations add and remove it. Sealed: no other implementation can exist.
+pub trait Transport: sealed::Sealed {
     /// Send an output report and return the input report that answers it (the one whose first
     /// byte echoes `request[0]`). Stale input queued before the request is discarded.
     fn exchange(&mut self, request: &Output) -> Result<Output>;

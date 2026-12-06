@@ -152,8 +152,9 @@ Layered so that no single bug reaches flash.
    constant `0x01` inside the builders. No public function takes a raw file id or a raw command
    byte. There is no `raw_send` in the library; the CLI's debugging aid is a log reader, not a
    sender. `fw_update`, `75` and anything addressed to PID `0x1629` are not implemented at all,
-   and a unit test greps the command module's opcode list against a deny-list (`0x75`, file ids
-   below `0x80`).
+   and a unit test holds every builder to an allow-list of command bytes (since M3). The HID
+   transport also validates every report against that allow-list before it reaches hidapi
+   (`command::validate_output` / `validate_feature`), so nothing else can be sent.
 2. **Identity gate at open.** VID/PID, usage page, interface number, then `90`. Firmware must be
    on an allow-list (start: `1.19.7`); otherwise the session is read-only unless
    `--allow-unknown-firmware` is given, and writes additionally require the slot read back to

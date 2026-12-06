@@ -117,3 +117,30 @@ fn parse_error_keeps_the_bytes() {
     assert_eq!(e.bytes, raw);
     assert!(Profile::parse(&raw[..100]).is_err());
 }
+
+/// Batch2 capture frames 25 and 121 (GG's live actuation reports), first 208 bytes; the other
+/// 436 bytes are zero. Thresholds only, no personal data.
+const FRAME_25: &str = "38614400043934052f2a062f2a072f2a082f2a092f2a0a2f2a0b2f2a0c2f2a0d2f2a0e2f2a0f2f2a102f2a112f2a122f2a132f2a142f2a152f2a162f2a172f2a182f2a192f2a1a2f2a1b2f2a1c2f2a1d2f2a1e2f2a1f2f2a202f2a212f2a222f2a232f2a242f2a252f2a262f2a272f2a282f2a2a2f2a2b2f2a2c2f2a2d2f2a2e2f2a2f2f2a302f2a312f2a321512332f2a342f2a352f2a362f2a372f2a382f2a392f2a6415128715128815128915128a15128b1512e02f2ae12f2ae22f2ae32f2ae42f2ae52f2ae62f2ae72f2af02f2a";
+const FRAME_121: &str = "38614400041512052f2a062f2a072f2a082f2a092f2a0a2f2a0b2f2a0c2f2a0d2f2a0e2f2a0f2f2a102f2a112f2a122f2a132f2a142f2a152f2a162f2a172f2a182f2a192f2a1a2f2a1b2f2a1c2f2a1d2f2a1e2f2a1f2f2a202f2a212f2a222f2a232f2a242f2a252f2a262f2a272f2a282f2a2a2f2a2b2f2a2c2f2a2d2f2a2e2f2a2f2f2a302f2a312f2a321512332f2a342f2a352f2a362f2a372f2a382f2a392f2a6415128715128815128915128a15128b1512e02f2ae12f2ae22f2ae32f2ae42f2ae52f2ae62f2ae72f2af02f2a";
+
+fn frame(prefix: &str) -> Vec<u8> {
+    let mut f = vec![0u8; 644];
+    for i in 0..prefix.len() / 2 {
+        f[i] = u8::from_str_radix(&prefix[2 * i..2 * i + 2], 16).unwrap();
+    }
+    f
+}
+
+#[test]
+fn live_actuation_from_saved_profile_matches_what_gg_sent() {
+    use mdapex_proto::actuation::ActuationTable;
+    use mdapex_proto::command::live_actuation;
+    // GG sent `38 61` (frames 25 / 121) and then saved these profiles: the table built from each
+    // saved profile must reproduce, all 644 bytes, the report GG sent just before.
+    for (name, expected) in [("save_act_a_2_0.bin", FRAME_25), ("save_act_a_1_0.bin", FRAME_121)] {
+        let Some(raw) = load(name) else { return };
+        let p = Profile::parse(&raw).unwrap();
+        let r = live_actuation(&ActuationTable::from_profile(&p).unwrap());
+        assert_eq!(r.to_vec(), frame(expected), "{name}");
+    }
+}

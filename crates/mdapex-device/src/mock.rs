@@ -1,15 +1,18 @@
-//! A small model of the keyboard's read-only side, for tests without hardware.
+//! A small model of the keyboard, for tests without hardware.
 //!
-//! It answers `90`, `F2`, `F5` on the output/input path and `83` flash reads on the feature path,
-//! and **refuses everything else**, so a test that drives [`crate::Keyboard`] through it also
-//! proves the session sent nothing but read-only reports. Fault injection: stale input queued
-//! before a request, stray replies to other commands after it, an error status, a missing reply.
+//! It answers `90`, `F2`, `F5` on the output/input path and `83` flash reads on the feature path;
+//! of the volatile commands it models `B2 <0..=4>` (switches the active slot, drops live
+//! changes), `34 <0|1>` and the `38 61` live actuation report. Every report first goes through
+//! the same allow-list validators as the HID transport ([`command::validate_output`],
+//! [`command::validate_feature`]); the mock **refuses everything else**, and records every report, so tests can
+//! prove a session sent nothing but what it should. Fault injection: stale input queued before a
+//! request, stray replies to other commands after it, an error status, a missing reply.
 
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
-use mdapex_proto::command::{FEATURE_LEN, Feature, OUTPUT_LEN, Output};
+use mdapex_proto::command::{self, FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 use mdapex_proto::flash::{CHUNK_LEN, IMAGE_LEN, Slot};
 
 use crate::transport::{ExchangeStats, RawIo, Transport, exchange_raw, input_payload};
@@ -32,10 +35,18 @@ pub struct MockTransport {
     pub report_id_in_reads: bool,
     /// Status byte to answer the next request with instead of 0.
     pub next_status: Option<u8>,
+    /// `(command, status)`: answer the next output report with this command byte with `status`.
+    pub fail_command: Option<(u8, u8)>,
     /// Swallow the next output request without replying.
     pub drop_next_reply: bool,
     /// Replies to other commands delivered after the next request, before its own reply.
     pub strays_after_next: Vec<Output>,
+    /// Active profile index (`B2` sets it). Starts at 1, like the user's keyboard.
+    pub active: u8,
+    /// Volatile flag (`34` sets it).
+    pub volatile: bool,
+    /// The last live actuation report, until the next `B2` drops it.
+    pub live_actuation: Option<Box<Feature>>,
     input: VecDeque<Output>,
     pending_read: Option<(Slot, usize)>,
     sent: Vec<Sent>,
@@ -61,8 +72,12 @@ impl MockTransport {
             region: 1,
             report_id_in_reads: false,
             next_status: None,
+            fail_command: None,
             drop_next_reply: false,
             strays_after_next: Vec::new(),
+            active: 1,
+            volatile: false,
+            live_actuation: None,
             input: VecDeque::new(),
             pending_read: None,
             sent: Vec::new(),
@@ -74,6 +89,25 @@ impl MockTransport {
     pub fn synthetic() -> MockTransport {
         MockTransport::new(std::array::from_fn(|s| {
             (0..IMAGE_LEN).map(|i| (i as u32).wrapping_mul(31).wrapping_add(s as u32 * 7) as u8).collect()
+        }))
+    }
+
+    /// Five slots holding minimal **valid** profiles (schema 3 / 8, CRC correct), every analog
+    /// key at 1.8 mm, named `mock 0` .. `mock 4`. For tests that need slots to parse without the
+    /// private fixtures.
+    pub fn valid_profiles() -> MockTransport {
+        use mdapex_proto::profile::{CRC_OFFSET, PROFILE_LEN};
+        MockTransport::new(std::array::from_fn(|n| {
+            let mut p = vec![0u8; PROFILE_LEN];
+            p[0..4].copy_from_slice(&3u32.to_le_bytes());
+            p[4..10].copy_from_slice(format!("mock {n}").as_bytes());
+            p[1080..1084].copy_from_slice(&8u32.to_le_bytes());
+            p[1084..1154].fill(47); // sensitivity_h, 1.8 mm
+            p[1154..1224].fill(42); // sensitivity_l
+            let crc = mdapex_proto::crc::stm32_crc(&p[..CRC_OFFSET]).expect("whole words");
+            p[CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+            p.resize(IMAGE_LEN, 0xFF);
+            p
         }))
     }
 
@@ -104,7 +138,14 @@ impl MockTransport {
     }
 
     fn answer(&mut self, request: &Output) -> Result<Option<Output>> {
-        let status = self.status();
+        command::validate_output(request).map_err(Error::Refused)?;
+        let status = match self.fail_command {
+            Some((c, s)) if c == request[0] => {
+                self.fail_command = None;
+                s
+            }
+            _ => self.status(),
+        };
         let r = match (request[0], request[1]) {
             (0x90, 0x00) => {
                 let mut r = reply(&[0x90, status]);
@@ -114,7 +155,22 @@ impl MockTransport {
             }
             (0xF2, 0x00) => reply(&[0xF2, status, self.layout]),
             (0xF5, 0x00) => reply(&[0xF5, status, self.region]),
-            (c, _) => return Err(Error::Hid(format!("mock: refuses output command {c:02x}"))),
+            (0xB2, idx) => {
+                if status == 0 {
+                    self.active = idx;
+                    self.live_actuation = None;
+                }
+                reply(&[0xB2, status, idx])
+            }
+            (0x34, v) => {
+                if status == 0 {
+                    self.volatile = v == 1;
+                }
+                reply(&[0x34, status])
+            }
+            _ => {
+                return Err(Error::Hid(format!("mock: refuses output report {:02x?}", &request[..4])));
+            }
         };
         if std::mem::take(&mut self.drop_next_reply) {
             return Ok(None);
@@ -152,6 +208,8 @@ impl RawIo for Io<'_> {
     }
 }
 
+impl crate::transport::sealed::Sealed for MockTransport {}
+
 impl Transport for MockTransport {
     fn exchange(&mut self, request: &Output) -> Result<Output> {
         let mut stats = ExchangeStats::default();
@@ -168,18 +226,15 @@ impl Transport for MockTransport {
 
     fn set_feature(&mut self, report: &Feature) -> Result<()> {
         self.sent.push(Sent::SetFeature(Box::new(*report)));
-        let size = u16::from_le_bytes([report[3], report[4]]) as usize;
-        let offset = u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
-        let slot = Slot::ALL.into_iter().find(|s| *s as u8 == report[2]);
-        match (report[0], report[1], slot) {
-            (0x83, 0x01, Some(slot))
-                if size == CHUNK_LEN && offset.is_multiple_of(CHUNK_LEN) && offset + size <= IMAGE_LEN =>
-            {
-                self.pending_read = Some((slot, offset));
-                Ok(())
-            }
-            _ => Err(Error::Hid(format!("mock: refuses feature report {:02x?}", &report[..9]))),
+        command::validate_feature(report).map_err(Error::Refused)?;
+        if report[0] == 0x38 {
+            self.live_actuation = Some(Box::new(*report));
+            return Ok(());
         }
+        let offset = u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
+        let slot = Slot::ALL.into_iter().find(|s| *s as u8 == report[2]).expect("validated");
+        self.pending_read = Some((slot, offset));
+        Ok(())
     }
 
     fn get_feature(&mut self) -> Result<Feature> {

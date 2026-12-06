@@ -1,20 +1,26 @@
-//! Device access for the Apex Pro TKL (2022): a HID transport, a read-only keyboard session and
-//! a mock transport for tests.
+//! Device access for the Apex Pro TKL (2022): a HID transport, a read-only keyboard session, a
+//! volatile (RAM-only) session behind a write gate, and a mock transport for tests.
 //!
-//! **Read-only.** The only reports this crate can send are the ones built by
-//! [`mdapex_proto::command`]: firmware version (`90`), layout (`F2`), region (`F5`) and the
-//! profile-slot flash read (`83`). Nothing here writes to the keyboard.
-#![deny(unsafe_code)]
+//! The only reports this crate can send are the ones built by [`mdapex_proto::command`]:
+//! - [`Keyboard`] (read-only): firmware version (`90`), layout (`F2`), region (`F5`) and the
+//!   profile-slot flash read (`83`);
+//! - [`LiveKeyboard`] (gated: no SteelSeries process running, known firmware): additionally load
+//!   slot (`B2`), volatile flag (`34`) and live actuation (`38 61`). RAM only.
+//!
+//! Nothing here erases or writes flash.
+#![forbid(unsafe_code)]
 
 mod error;
 pub mod guard;
 pub mod hid;
 pub mod keyboard;
+pub mod live;
 pub mod mock;
 pub mod transport;
 
 pub use error::{Error, Result};
 pub use hid::HidTransport;
 pub use keyboard::{Keyboard, Pacing};
+pub use live::LiveKeyboard;
 pub use mock::MockTransport;
 pub use transport::Transport;

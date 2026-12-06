@@ -31,11 +31,11 @@ Status: ✅ = confirmed in a capture, 📄 = from the descriptor only.
 | `83 01 <fs> <size:u16> <off:u32>` | feature SET, then feature GET | reply (644-byte feature report) `83 <status=00> <size bytes>` | read flash file chunk. GG reads all 5 slots at start-up, 25 × 500 bytes each, SET and GET ~15 ms apart; `mdapex dump` does the same and gets back exactly GG's bytes | ✅ capture + hardware |
 | `F5 00` | output→input | reply `F5 00 <region>` | read region id (= 1 on this unit) | ✅ |
 | `B1 <idx>` | output | | validate profile `idx` | ✅ |
-| `B2 <idx>` | output | | **load / activate** onboard profile `idx` (0–4) | ✅ |
-| `34 <volatile>` | output | 0 or 1 | set profile volatile flag (0 after saving to a slot) | ✅ |
+| `B2 <idx>` | output | reply `B2 00 <idx?>` (`B2 01` → `B2 00 01`, ~19 ms) | **load / activate** onboard profile `idx` (0–4); loading the active slot drops live changes | ✅ |
+| `34 <volatile>` | output | 0 or 1; reply `34 00` (~2 ms) | set profile volatile flag (0 after saving to a slot). `34 01` only in the descriptor (`post_deploy_onboard` for a non-slot deploy), never captured | ✅ `34 00` |
 | `90 00` | output→input | | firmware version (reply: `90 00 "1.19.7"`) | ✅ |
 | `75 …` | output | | region write: **writes flash on every call, never send** | 📄 |
-| `38 61 <n=0x44> <layer> (hid,h,l)×n` | feature | layer 0 = main, 2 = second actuation | **live actuation thresholds** | ✅ |
+| `38 61 <n=0x44> <layer> (hid,h,l)×n` | feature, no reply | layer 0 = main, 2 = second actuation | **live actuation thresholds**, always all 68 analog keys in ascending HID order (the descriptor's key count is a constant) | ✅ layer 0 |
 | `38 62 <n> (hid,mode)×n` | feature | mode ∈ {0,2,3,4} | release mode (rapid trigger) | 📄 |
 | `38 65 <n> (hid,sens)×n` | feature | | rapid-trigger sensitivity | 📄 |
 | `38 66 <en>` | output | | rapid tap (SOCD) enable | 📄 |
@@ -52,11 +52,17 @@ GG start-up sequence (✅, `startup` capture): `90`, `F5`, `90`, `F2`, `F5`, 5 �
 Profile save sequence (✅). Only `02`→`03`×25→`B1` is the descriptor's `write_onboard_profile_device_schema_8`; `B2`, `34` and `90` are separate calls GG makes afterwards:
 `02 01 81` → 25 × `03 01 81 f401 <off>` → `B1 01` → `B2 01` → `34 00` → `90`.
 
+Reply framing: every reply seen is `<command> <status> <payload>` (`B1 00 01 01`, `B2 00 01`,
+`F5 00 01`, `1F 00 82`). What the payload byte means differs per command; do not assume.
+
 ## Actuation ✅
 - Each key is a `(hid, h, l)` triple. The level is `n × 0.1 mm`, n = 1…40, looked up from the `(l h)` pair table in
   `apex_pro_tkl_2022.txt` (`hall-thresholds-to-actuation-alist`).
   - Seen: 1.0 mm = `h=21 l=18`, 1.8 mm = `h=47 l=42`, 2.0 mm = `h=57 l=52`.
 - 68 (`0x44`) analog keys. The firmware has 70 analog key slots and 24 mechanical ones.
+- Live (`38 61`): the 68 keys are the non-zero HIDs of firmware indices 0..70, **sorted ascending**
+  (`04 05 … 39 64 87 … 8B E0 … E7 F0`), each `(hid, h, l)`; then zero padding to 644 bytes.
+  `mdapex` rebuilds batch2 frames 25 and 121 byte for byte from the profiles saved right after them.
 
 ## Onboard profile (flash file `0x80+idx`, schema 8 on fw ≥ 1.19.0) ✅
 Layout from `profile_fs_device_schema_8`, all fields unaligned:
@@ -86,6 +92,19 @@ u32 crc        // stm32-crc over everything above
 ## OLED
 128×40 pixels, 1 bit per pixel = 640 bytes. The image stored in a profile (blob 2010..2650) is **row-major, 16 bytes per row, MSB = leftmost pixel, 1 = lit** ✅ (slot 0x81 renders to a clean logo and the word "zoo"). Whether `1F 81` uses the same packing is 📄.
 GIFs are sent as frames at up to 10 FPS.
+
+## Volatile commands on hardware (M3, `mdapex live`, 2026-12-06) ✅
+GG fully quit. Each step was followed by a dump of all five slots, and every dump was
+byte-identical to the slots before the test:
+- `34 00` → `34 00`.
+- `B2 01` (slot 1 active) → `B2 00 01`.
+- `38 61` with A at 2.0 mm (frame 25), 1.0 mm (frame 121), then 3.6 mm: no reply. `90` still
+  answers 100 ms later. At 3.6 mm, A needed a much deeper press than its neighbours (checked by
+  hand). **So `38 61` takes effect at once, without `34 01`.**
+- `B2 01` again → A back at its stored 1.8 mm (checked by hand).
+- After an unplug and replug: firmware 1.19.7, all slots identical. Nothing persisted.
+- Not tested: `34 01` (never captured; `mdapex` refuses to send it), `B2` to a slot other than
+  the active one, and the second-actuation layer (`38 61 … 02`).
 
 ## Still to verify on hardware
 - RGB direct write `0x40` (Prism did not stream it during the captures; static lighting seems to live in the firmware).

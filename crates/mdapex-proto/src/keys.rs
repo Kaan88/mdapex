@@ -24,6 +24,18 @@ pub const INDEX_TO_HID: [u8; NUM_KEYS] = [
     254, 255,
 ];
 
+/// Number of real analog keys (68 of the 70 analog slots are used).
+pub const NUM_ANALOG_KEYS: usize = 68;
+
+/// HID usages of the analog keys in ascending order: the order of the keys in the live
+/// actuation report (`38 61`). GG's `device-analog-hid-codes` builds the same list (non-zero
+/// HIDs of the first 70 indices, sorted), and the captured reports follow it.
+pub fn analog_hids_sorted() -> [u8; NUM_ANALOG_KEYS] {
+    let mut v: Vec<u8> = Key::all().filter(|k| k.is_analog()).map(Key::default_hid).collect();
+    v.sort_unstable();
+    v.try_into().expect("68 analog keys, checked by a test")
+}
+
 /// A firmware key index that exists on this keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Key(u8);
@@ -40,6 +52,14 @@ impl Key {
             return None;
         }
         INDEX_TO_HID.iter().position(|&h| h == hid).map(|i| Key(i as u8))
+    }
+
+    /// The key with this display name (case-insensitive), e.g. `A`, `Space`, `LShift`. Names
+    /// shared by several keys (the OLED menu keys) and unknown names give `None`.
+    pub fn from_name(name: &str) -> Option<Key> {
+        let mut found = Key::all().filter(|k| k.name().eq_ignore_ascii_case(name) && k.name() != "?");
+        let k = found.next()?;
+        found.next().is_none().then_some(k)
     }
 
     /// Every real key, in firmware order.
@@ -161,6 +181,25 @@ mod tests {
         assert_eq!(Key::from_index(93), None);
         assert_eq!(Key::from_index(NUM_KEYS), None);
         assert_eq!(Key::from_hid(0), None);
+    }
+
+    #[test]
+    fn analog_order_is_68_sorted_hids() {
+        let h = analog_hids_sorted();
+        assert_eq!(h.len(), NUM_ANALOG_KEYS);
+        assert!(h.windows(2).all(|w| w[0] < w[1]));
+        // First and last entries of the captured `38 61` reports.
+        assert_eq!((h[0], h[NUM_ANALOG_KEYS - 1]), (0x04, 0xF0));
+        assert!(!h.contains(&0x29), "Esc is mechanical");
+    }
+
+    #[test]
+    fn names_resolve_to_one_key() {
+        assert_eq!(Key::from_name("a"), Key::from_hid(0x04));
+        assert_eq!(Key::from_name("LShift"), Key::from_hid(0xE1));
+        assert_eq!(Key::from_name("OLED key"), None);
+        assert_eq!(Key::from_name("?"), None);
+        assert_eq!(Key::from_name("nope"), None);
     }
 
     #[test]

@@ -1,12 +1,20 @@
 //! Report payloads and reply parsers. Payloads exclude the report ID (always 0); the transport
 //! adds it.
 //!
-//! Only **read-only** commands exist so far. Commands that change the keyboard are added one at a
-//! time, each after review, and never as a generic "send these bytes".
+//! Two groups of commands exist:
+//! - **read-only**: firmware version (`90`), layout (`F2`), region (`F5`), flash read (`83`);
+//! - **volatile** (RAM only, no flash): load a profile slot (`B2`), the profile volatile flag
+//!   (`34`) and live actuation (`38 61`, layer 0). Each was captured from GG.
+//!
+//! Commands that change the keyboard are added one at a time, each after review, and never as a
+//! generic "send these bytes". Flash erase/write (`02`, `03`) and region write (`75`) cannot be
+//! built at all; a test holds every builder to an allow-list.
 
 use std::fmt;
 
+use crate::actuation::ActuationTable;
 use crate::flash::{CHUNK_LEN, PROFILE_FS, Slot};
+use crate::keys::NUM_ANALOG_KEYS;
 
 /// Output/input report payload length.
 pub const OUTPUT_LEN: usize = 64;
@@ -20,9 +28,31 @@ const CMD_FLASH_READ: u8 = 0x83;
 const CMD_FW_VERSION: u8 = 0x90;
 const CMD_READ_LAYOUT: u8 = 0xF2;
 const CMD_READ_REGION: u8 = 0xF5;
+const CMD_LOAD_PROFILE: u8 = 0xB2;
+const CMD_SET_VOLATILE: u8 = 0x34;
+const CMD_LIVE: u8 = 0x38;
+/// `38 61`: actuation thresholds (the descriptor's `hall_thresholds`).
+const LIVE_HALL_THRESHOLDS: u8 = 0x61;
+/// Layer byte of `38 61`: 0 = main actuation (captured). Layer 2 (second actuation) is not built.
+const THRESHOLD_LAYER_MAIN: u8 = 0x00;
 
-/// Every command byte this module can build. Checked by a test against a deny-list.
-pub const BUILT_COMMANDS: &[u8] = &[CMD_FLASH_READ, CMD_FW_VERSION, CMD_READ_LAYOUT, CMD_READ_REGION];
+/// Command bytes of the read-only commands.
+pub const READ_ONLY_COMMANDS: &[u8] = &[CMD_FLASH_READ, CMD_FW_VERSION, CMD_READ_LAYOUT, CMD_READ_REGION];
+/// Command bytes of the volatile (RAM-only) commands.
+pub const VOLATILE_COMMANDS: &[u8] = &[CMD_LOAD_PROFILE, CMD_SET_VOLATILE, CMD_LIVE];
+/// Every command byte this module can build: exactly the two lists above. A test checks every
+/// builder against it.
+pub const BUILT_COMMANDS: &[u8] = &[
+    CMD_FLASH_READ,
+    CMD_FW_VERSION,
+    CMD_READ_LAYOUT,
+    CMD_READ_REGION,
+    CMD_LOAD_PROFILE,
+    CMD_SET_VOLATILE,
+    CMD_LIVE,
+];
+/// The only `38 xx` sub-command this module can build.
+pub const LIVE_SUBCOMMANDS: &[u8] = &[LIVE_HALL_THRESHOLDS];
 
 fn output(bytes: &[u8]) -> Output {
     let mut r = [0u8; OUTPUT_LEN];
@@ -55,6 +85,92 @@ pub fn flash_read(slot: Slot, offset: u32) -> Feature {
     r[3..5].copy_from_slice(&(CHUNK_LEN as u16).to_le_bytes());
     r[5..9].copy_from_slice(&offset.to_le_bytes());
     r
+}
+
+/// Load (activate) a profile slot: `B2 <index 0..=4>`, an output report. Reply `B2 00 <x>`
+/// (GG at start-up and after every save: `B2 01` → `B2 00 01`, about 19 ms).
+/// RAM only as far as is known; GG sends it on every start-up.
+pub fn load_profile(slot: Slot) -> Output {
+    output(&[CMD_LOAD_PROFILE, slot.index()])
+}
+
+/// Set the profile volatile flag: `34 00` or `34 01`, an output report. GG sends `34 00` after a
+/// save and at start-up (reply `34 00`); `34 01` is what its `post_deploy_onboard` sends for a
+/// deploy that is not saved to a slot (descriptor only, never captured).
+pub fn set_volatile(volatile: bool) -> Output {
+    output(&[CMD_SET_VOLATILE, volatile as u8])
+}
+
+/// Live actuation thresholds for all 68 analog keys, main layer: feature report
+/// `38 61 44 00 (hid, h, l) × 68`, zero padded. The keyboard sends no reply. RAM only: lost on
+/// `B2` or a power cycle.
+pub fn live_actuation(table: &ActuationTable) -> Feature {
+    let mut r = [0u8; FEATURE_LEN];
+    r[..4].copy_from_slice(&[CMD_LIVE, LIVE_HALL_THRESHOLDS, NUM_ANALOG_KEYS as u8, THRESHOLD_LAYER_MAIN]);
+    for (i, (hid, h, l)) in table.triples().enumerate() {
+        r[4 + 3 * i..7 + 3 * i].copy_from_slice(&[hid, h, l]);
+    }
+    r
+}
+
+/// Whether an output report may be sent, byte for byte in shape: `90 00`, `F2 00`, `F5 00`,
+/// `B2 <0..=4>`, `34 00`, all zero after that. `34 01` can be built but is refused here until a
+/// capture shows what it does. The HID transport calls this
+/// on every report before it reaches the device, so nothing else can be sent even by code that
+/// bypasses the builders.
+pub fn validate_output(r: &Output) -> Result<(), String> {
+    let shape_ok = match (r[0], r[1]) {
+        (CMD_FW_VERSION | CMD_READ_LAYOUT | CMD_READ_REGION, 0x00) => true,
+        (CMD_LOAD_PROFILE, idx) => idx <= 4,
+        (CMD_SET_VOLATILE, v) => v == 0,
+        _ => false,
+    };
+    if !shape_ok || r[2..].iter().any(|&b| b != 0) {
+        return Err(format!("output report {:02x?} is not on the allow-list", &r[..4]));
+    }
+    Ok(())
+}
+
+/// Whether a feature report is one this module builds: a profile-slot flash read
+/// (`83 01 <80..=84> f401 <offset, multiple of 500, < 12500>`) or a main-layer live actuation
+/// report (`38 61 44 00`, the 68 analog keys in order with thresholds from the level table).
+/// Everything after the payload must be zero. Called by the HID transport, like
+/// [`validate_output`].
+pub fn validate_feature(r: &Feature) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("feature report {:02x?} is not on the allow-list ({why})", &r[..9]));
+    let end = match (r[0], r[1]) {
+        (CMD_FLASH_READ, PROFILE_FS) => {
+            let size = u16::from_le_bytes([r[3], r[4]]) as usize;
+            let offset = u32::from_le_bytes([r[5], r[6], r[7], r[8]]) as usize;
+            if !Slot::ALL.iter().any(|s| s.file_id() == r[2]) {
+                return refuse("not a profile slot file");
+            }
+            if size != CHUNK_LEN || !offset.is_multiple_of(CHUNK_LEN) || offset + size > crate::flash::IMAGE_LEN {
+                return refuse("chunk size or offset");
+            }
+            9
+        }
+        (CMD_LIVE, LIVE_HALL_THRESHOLDS) => {
+            if r[2..4] != [NUM_ANALOG_KEYS as u8, THRESHOLD_LAYER_MAIN] {
+                return refuse("key count or layer");
+            }
+            let body = &r[4..4 + 3 * NUM_ANALOG_KEYS];
+            for (t, hid) in body.chunks(3).zip(crate::keys::analog_hids_sorted()) {
+                if t[0] != hid {
+                    return refuse("key order");
+                }
+                if crate::actuation::Level::from_thresholds(t[1], t[2]).map(|l| l.thresholds()) != Some((t[1], t[2])) {
+                    return refuse("thresholds not from the level table");
+                }
+            }
+            4 + 3 * NUM_ANALOG_KEYS
+        }
+        _ => return refuse("command"),
+    };
+    if r[end..].iter().any(|&b| b != 0) {
+        return refuse("non-zero padding");
+    }
+    Ok(())
 }
 
 /// A reply that is not what was expected.
@@ -108,6 +224,22 @@ pub fn parse_region(reply: &Output) -> Result<u8, ReplyError> {
     Ok(reply[2])
 }
 
+/// Reply to [`load_profile`]: `B2 00 <x>`. Returns `x` uninterpreted. It was `01` after `B2 01`,
+/// so it is probably the slot index, but that is one observation, not a fact: callers report it
+/// rather than rely on it. (Byte 2 means different things for different commands: `1F 82`
+/// answers `1F 00 82`.)
+pub fn parse_load_profile(reply: &Output) -> Result<u8, ReplyError> {
+    check(reply, CMD_LOAD_PROFILE)?;
+    Ok(reply[2])
+}
+
+/// Reply to [`set_volatile`]: `34 00`. Byte 1 is read as a status, like every other reply seen
+/// (`B2 00 01`, `B1 00 01 01`, `F5 00 01`, `1F 00 82`: command, status, payload). Only the reply
+/// to `34 00` has been seen, so callers should also show the raw reply.
+pub fn parse_set_volatile(reply: &Output) -> Result<(), ReplyError> {
+    check(reply, CMD_SET_VOLATILE)
+}
+
 /// The 500 data bytes of a flash-read reply (`83 00 <data>`).
 pub fn parse_flash_read(reply: &Feature) -> Result<&[u8], ReplyError> {
     check(reply, CMD_FLASH_READ)?;
@@ -149,12 +281,164 @@ mod tests {
         );
     }
 
-    #[test]
-    fn builds_no_dangerous_command() {
-        // Flash erase/write, region write (writes flash every call), firmware update.
-        const DENY: &[u8] = &[0x02, 0x03, 0x75];
-        for c in BUILT_COMMANDS {
-            assert!(!DENY.contains(c), "command {c:02x} is not allowed in the read-only build");
+    use crate::actuation::Level;
+    use crate::keys::Key;
+
+    /// Batch2 capture frames 25 and 121 (GG, live actuation before each save), first 208 bytes;
+    /// the remaining 436 bytes are zero. "zoo" at the time: every key 1.8 mm, the seven
+    /// ISO/intl keys 1.0 mm, A at 2.0 mm (frame 25) and 1.0 mm (frame 121).
+    const FRAME_25: &str = "38614400043934052f2a062f2a072f2a082f2a092f2a0a2f2a0b2f2a0c2f2a0d2f2a0e2f2a0f2f2a102f2a112f2a122f2a132f2a142f2a152f2a162f2a172f2a182f2a192f2a1a2f2a1b2f2a1c2f2a1d2f2a1e2f2a1f2f2a202f2a212f2a222f2a232f2a242f2a252f2a262f2a272f2a282f2a2a2f2a2b2f2a2c2f2a2d2f2a2e2f2a2f2f2a302f2a312f2a321512332f2a342f2a352f2a362f2a372f2a382f2a392f2a6415128715128815128915128a15128b1512e02f2ae12f2ae22f2ae32f2ae42f2ae52f2ae62f2ae72f2af02f2a";
+    const FRAME_121: &str = "38614400041512052f2a062f2a072f2a082f2a092f2a0a2f2a0b2f2a0c2f2a0d2f2a0e2f2a0f2f2a102f2a112f2a122f2a132f2a142f2a152f2a162f2a172f2a182f2a192f2a1a2f2a1b2f2a1c2f2a1d2f2a1e2f2a1f2f2a202f2a212f2a222f2a232f2a242f2a252f2a262f2a272f2a282f2a2a2f2a2b2f2a2c2f2a2d2f2a2e2f2a2f2f2a302f2a312f2a321512332f2a342f2a352f2a362f2a372f2a382f2a392f2a6415128715128815128915128a15128b1512e02f2ae12f2ae22f2ae32f2ae42f2ae52f2ae62f2ae72f2af02f2a";
+
+    fn zoo_table(a_level: u8) -> ActuationTable {
+        let mut t = ActuationTable::uniform(Level::new(18).unwrap());
+        for hid in [0x32, 0x64, 0x87, 0x88, 0x89, 0x8A, 0x8B] {
+            assert!(t.set(Key::from_hid(hid).unwrap(), Level::new(10).unwrap()));
         }
+        assert!(t.set(Key::from_hid(0x04).unwrap(), Level::new(a_level).unwrap()));
+        t
+    }
+
+    fn feature(prefix: &str) -> Feature {
+        let mut f = [0u8; FEATURE_LEN];
+        let b = hex(prefix);
+        f[..b.len()].copy_from_slice(&b);
+        f
+    }
+
+    #[test]
+    fn live_actuation_matches_capture() {
+        assert_eq!(live_actuation(&zoo_table(20)), feature(FRAME_25));
+        assert_eq!(live_actuation(&zoo_table(10)), feature(FRAME_121));
+    }
+
+    #[test]
+    fn load_profile_and_volatile_match_capture() {
+        // Save sequence: `B2 01`, `34 00`; zero padded to 64 bytes.
+        assert_eq!(load_profile(Slot::Slot1), output(&hex("b201")));
+        assert_eq!(set_volatile(false), output(&hex("3400")));
+        assert_eq!(set_volatile(true), output(&hex("3401")));
+        for s in Slot::ALL {
+            assert_eq!(load_profile(s)[1], s.index());
+            assert!(load_profile(s)[1] <= 4);
+        }
+    }
+
+    #[test]
+    fn parses_volatile_replies() {
+        assert_eq!(parse_load_profile(&output(&hex("b20001"))), Ok(1));
+        assert_eq!(parse_set_volatile(&output(&hex("3400"))), Ok(()));
+        assert_eq!(
+            parse_load_profile(&output(&hex("340001"))),
+            Err(ReplyError::WrongCommand { expected: 0xB2, got: 0x34 })
+        );
+        assert_eq!(
+            parse_set_volatile(&output(&hex("3401"))),
+            Err(ReplyError::Status { command: 0x34, status: 1 })
+        );
+    }
+
+    /// One report of every kind this module can build.
+    fn every_builder() -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = vec![
+            fw_version().to_vec(),
+            read_layout().to_vec(),
+            read_region().to_vec(),
+            set_volatile(false).to_vec(),
+            live_actuation(&ActuationTable::uniform(Level::MIN)).to_vec(),
+            live_actuation(&ActuationTable::uniform(Level::MAX)).to_vec(),
+        ];
+        for s in Slot::ALL {
+            v.push(load_profile(s).to_vec());
+            v.push(flash_read(s, 0).to_vec());
+        }
+        v
+    }
+
+    #[test]
+    fn builds_only_allowed_commands() {
+        // Allow-list: exactly these command bytes, and `38` only with sub-command `61`.
+        const ALLOWED: &[u8] = &[0x83, 0x90, 0xF2, 0xF5, 0xB2, 0x34, 0x38];
+        let mut built: Vec<u8> = BUILT_COMMANDS.to_vec();
+        built.sort_unstable();
+        let mut allowed = ALLOWED.to_vec();
+        allowed.sort_unstable();
+        assert_eq!(built, allowed, "BUILT_COMMANDS changed: review before extending the allow-list");
+        let mut lists = [READ_ONLY_COMMANDS, VOLATILE_COMMANDS].concat();
+        lists.sort_unstable();
+        assert_eq!(lists, allowed);
+        for r in every_builder() {
+            assert!(ALLOWED.contains(&r[0]), "built command {:02x}", r[0]);
+            if r[0] == 0x38 {
+                assert!(LIVE_SUBCOMMANDS.contains(&r[1]) && r[1] == 0x61);
+                assert_eq!(r[3], 0x00, "only the main actuation layer");
+            }
+            if r[0] == 0x83 {
+                assert_eq!(r[1], 0x01, "profile filesystem only");
+                assert!((0x80..=0x84).contains(&r[2]), "profile slot files only");
+            }
+        }
+        // Flash erase / write, region write: never buildable.
+        for c in [0x02, 0x03, 0x75] {
+            assert!(!BUILT_COMMANDS.contains(&c));
+        }
+    }
+
+    #[test]
+    fn every_builder_passes_the_transport_validators() {
+        for r in every_builder() {
+            match r.len() {
+                OUTPUT_LEN => validate_output(&r.try_into().unwrap()).unwrap(),
+                FEATURE_LEN => validate_feature(&r.try_into().unwrap()).unwrap(),
+                n => panic!("report of {n} bytes"),
+            }
+        }
+        for offset in crate::flash::chunk_offsets() {
+            validate_feature(&flash_read(Slot::Slot4, offset)).unwrap();
+        }
+        validate_feature(&feature(FRAME_25)).unwrap();
+    }
+
+    #[test]
+    fn validators_refuse_dangerous_and_malformed_reports() {
+        // Output: erase (even of a slot), region write, unknown commands, out-of-range args.
+        for bad in ["020181", "020102", "75", "7501", "b205", "b2ff", "3401", "3402", "9001", "41", "1f82", "b101", "0090"] {
+            assert!(validate_output(&output(&hex(bad))).is_err(), "{bad}");
+        }
+        // Trailing junk after an allowed command.
+        assert!(validate_output(&output(&hex("b20100ff"))).is_err());
+        // Feature: flash write, firmware file read, wrong fs, bad chunk, other 38 sub-commands,
+        // second-actuation layer, bad key order / thresholds, junk padding, OLED / RGB direct.
+        let mut bad: Vec<Feature> = vec![
+            feature("030181f40100000000"),
+            feature("830102f40100000000"),
+            feature("830080f40100000000"),
+            feature("830185f40100000000"),
+            feature("830180f50100000000"),
+            feature("830180f401d0300000"),
+            feature("830180f40101000000"),
+            feature("3862440004"),
+            feature("40010400ff00"),
+            feature("1f81ff"),
+        ];
+        let mut layer2 = feature(FRAME_25);
+        layer2[3] = 2;
+        let mut order = feature(FRAME_25);
+        order.swap(4, 7);
+        let mut thresholds = feature(FRAME_25);
+        thresholds[5] = 0x99;
+        let mut legacy = feature(FRAME_25); // (h 50, l 46): only accepted when reading profiles
+        legacy[5..7].copy_from_slice(&[50, 46]);
+        let mut padding = feature(FRAME_25);
+        padding[643] = 1;
+        let mut count = feature(FRAME_25);
+        count[2] = 1;
+        bad.extend([layer2, order, thresholds, legacy, padding, count]);
+        for (i, r) in bad.iter().enumerate() {
+            assert!(validate_feature(r).is_err(), "case {i}: {:02x?}", &r[..8]);
+        }
+        let mut read_junk = flash_read(Slot::Slot0, 0);
+        read_junk[100] = 1;
+        assert!(validate_feature(&read_junk).is_err());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mdapex-device"
-description = "Apex Pro TKL (2022) device access: HID transport, read-only keyboard session, mock transport."
+description = "Apex Pro TKL (2022) device access: HID transport, read-only session, gated volatile session, mock transport."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

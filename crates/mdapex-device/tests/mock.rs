@@ -1,10 +1,13 @@
 //! The keyboard session against the mock transport.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use mdapex_device::mock::Sent;
-use mdapex_device::{Error, Keyboard, MockTransport, Pacing};
-use mdapex_proto::command::{BUILT_COMMANDS, ReplyError};
+use mdapex_device::{Error, Keyboard, LiveKeyboard, MockTransport, Pacing};
+use mdapex_proto::actuation::{ActuationTable, Level};
+use mdapex_proto::command::{READ_ONLY_COMMANDS, ReplyError};
+use mdapex_proto::keys::Key;
 use mdapex_proto::flash::Slot;
 use mdapex_proto::profile::Profile;
 
@@ -114,7 +117,7 @@ fn only_read_only_commands_are_sent() {
             Sent::SetFeature(r) => r[0],
             Sent::GetFeature => continue,
         };
-        assert!(BUILT_COMMANDS.contains(&cmd), "sent {cmd:02x}");
+        assert!(READ_ONLY_COMMANDS.contains(&cmd), "sent {cmd:02x}");
     }
 }
 
@@ -132,4 +135,185 @@ fn fixture_slots_read_back_identically_and_parse() {
         let p = Profile::parse(&image).unwrap();
         assert_eq!(p.to_image(), image);
     }
+}
+
+// ---- the volatile session ------------------------------------------------------------------
+
+fn no_gg() -> Option<Vec<String>> {
+    Some(vec![])
+}
+
+fn gg_running() -> Option<Vec<String>> {
+    Some(vec!["SteelSeriesGG.exe".into()])
+}
+
+fn unknown_processes() -> Option<Vec<String>> {
+    None
+}
+
+fn live(t: MockTransport) -> LiveKeyboard<MockTransport> {
+    LiveKeyboard::with_mock(kb(t), no_gg).unwrap()
+}
+
+fn sent_commands(t: &MockTransport) -> Vec<u8> {
+    t.sent()
+        .iter()
+        .filter_map(|s| match s {
+            Sent::Output(r) => Some(r[0]),
+            Sent::SetFeature(r) => Some(r[0]),
+            Sent::GetFeature => None,
+        })
+        .collect()
+}
+
+#[test]
+fn gate_refuses_when_gg_runs_or_processes_are_unknown() {
+    assert!(matches!(
+        LiveKeyboard::with_mock(kb(MockTransport::synthetic()), gg_running),
+        Err(Error::SteelSeriesRunning(_))
+    ));
+    assert!(matches!(
+        LiveKeyboard::with_mock(kb(MockTransport::synthetic()), unknown_processes),
+        Err(Error::ProcessCheckFailed)
+    ));
+}
+
+#[test]
+fn gate_refuses_unknown_firmware() {
+    let mut t = MockTransport::synthetic();
+    t.firmware = "1.20.0".into();
+    assert!(matches!(
+        LiveKeyboard::with_mock(kb(t), no_gg),
+        Err(Error::UnsupportedFirmware(v)) if v == "1.20.0"
+    ));
+}
+
+#[test]
+fn gate_rechecks_before_every_command() {
+    // A session opened while nothing ran; the probe then sees GG: no state-changing report is
+    // sent by any of the three commands.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    fn gg_after_first_check() -> Option<Vec<String>> {
+        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some(vec![])
+        } else {
+            Some(vec!["SteelSeriesGGClient.exe".into()])
+        }
+    }
+    let mut k = LiveKeyboard::with_mock(kb(MockTransport::valid_profiles()), gg_after_first_check).unwrap();
+    assert!(matches!(k.clear_volatile(), Err(Error::SteelSeriesRunning(_))));
+    let table = ActuationTable::uniform(Level::new(18).unwrap());
+    assert!(matches!(k.set_live_actuation(&table), Err(Error::SteelSeriesRunning(_))));
+    assert!(matches!(k.load_profile(Slot::Slot1), Err(Error::SteelSeriesRunning(_))));
+    let t = k.into_keyboard().into_transport();
+    let cmds = sent_commands(&t);
+    assert!(cmds.iter().all(|c| [0x90, 0x83].contains(c)), "{cmds:02x?}");
+    assert_eq!(t.active, 1);
+}
+
+#[test]
+fn clear_volatile_returns_the_raw_reply() {
+    let mut t = MockTransport::synthetic();
+    t.volatile = true;
+    let mut k = live(t);
+    assert_eq!(&k.clear_volatile().unwrap()[..2], &[0x34, 0x00]);
+    let t = k.into_keyboard().into_transport();
+    assert!(!t.volatile);
+    assert_eq!(sent_commands(&t), vec![0x90, 0x34]);
+}
+
+#[test]
+fn volatile_error_status_is_reported_as_maybe_sent() {
+    let mut t = MockTransport::synthetic();
+    t.fail_command = Some((0x34, 2));
+    let mut k = live(t);
+    let e = k.clear_volatile().unwrap_err();
+    assert!(matches!(
+        e,
+        Error::MaybeSent { ref cause, .. }
+            if matches!(**cause, Error::Reply(ReplyError::Status { command: 0x34, status: 2 }))
+    ), "{e}");
+}
+
+#[test]
+fn load_refuses_a_slot_that_is_not_a_profile() {
+    // Synthetic slots have no valid CRC: the slot is read, nothing is loaded.
+    let mut k = live(MockTransport::synthetic());
+    assert!(matches!(k.load_profile(Slot::Slot1), Err(Error::InvalidSlot { index: 1, .. })));
+    let t = k.into_keyboard().into_transport();
+    assert!(!sent_commands(&t).contains(&0xB2));
+}
+
+#[test]
+fn load_a_valid_slot() {
+    let mut k = live(MockTransport::valid_profiles());
+    let reply = k.load_profile(Slot::Slot3).unwrap();
+    assert_eq!(&reply[..3], &[0xB2, 0x00, 0x03]);
+    let t = k.into_keyboard().into_transport();
+    assert_eq!(t.active, 3);
+    // 90 (gate), 25 slot reads, then exactly one B2.
+    let cmds = sent_commands(&t);
+    assert_eq!(cmds.iter().filter(|&&c| c == 0x83).count(), 25);
+    assert_eq!(cmds.last(), Some(&0xB2));
+}
+
+#[test]
+fn load_reply_error_status_is_reported() {
+    let mut t = MockTransport::valid_profiles();
+    t.fail_command = Some((0xB2, 1));
+    let mut k = live(t);
+    assert!(matches!(k.load_profile(Slot::Slot2), Err(Error::MaybeSent { .. })));
+    assert_eq!(k.reader().transport().active, 1, "a failed load changes nothing in the model");
+}
+
+#[test]
+fn dropped_load_reply_is_maybe_sent() {
+    let mut k = live(MockTransport::valid_profiles());
+    k.reader().transport_mut().drop_next_reply = true; // the B2's reply never comes
+    let e = k.load_profile(Slot::Slot1).unwrap_err();
+    assert!(
+        matches!(e, Error::MaybeSent { ref cause, .. } if matches!(**cause, Error::Timeout { command: 0xB2 })),
+        "{e}"
+    );
+}
+
+#[test]
+fn live_actuation_without_reply_is_followed_by_a_firmware_query() {
+    let mut k = live(MockTransport::synthetic());
+    k.set_live_actuation(&ActuationTable::uniform(Level::new(18).unwrap())).unwrap();
+    let t = k.into_keyboard().into_transport();
+    assert_eq!(sent_commands(&t), vec![0x90, 0x38, 0x90]);
+    assert!(t.live_actuation.is_some());
+}
+
+#[test]
+fn live_actuation_then_reload_drops_the_live_change() {
+    let mut k = live(MockTransport::valid_profiles());
+    let base = Profile::parse(&k.reader().read_slot(Slot::Slot1).unwrap()).unwrap();
+    let mut table = ActuationTable::from_profile(&base).unwrap();
+    let a = Key::from_name("A").unwrap();
+    assert!(table.set(a, Level::new(20).unwrap()));
+    k.set_live_actuation(&table).unwrap();
+    let report = k.reader().transport().live_actuation.clone().unwrap();
+    assert_eq!(&report[..10], &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52, 0x05, 47, 42]);
+    assert_eq!(&k.load_profile(Slot::Slot1).unwrap()[..3], &[0xB2, 0x00, 0x01]);
+    let t = k.into_keyboard().into_transport();
+    assert!(t.live_actuation.is_none(), "B2 drops live changes");
+    let cmds = sent_commands(&t);
+    assert!(cmds.iter().all(|c| [0x90, 0x83, 0x38, 0xB2].contains(c)), "{cmds:02x?}");
+}
+
+#[test]
+fn fixture_profiles_give_the_captured_live_report() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local");
+    let Some(t) = MockTransport::from_fixtures(&dir) else {
+        eprintln!("skipping: fixtures/local/slot_8x.bin not present");
+        return;
+    };
+    let mut k = live(t);
+    let base = Profile::parse(&k.reader().read_slot(Slot::Slot1).unwrap()).unwrap();
+    let mut table = ActuationTable::from_profile(&base).unwrap();
+    table.set(Key::from_name("A").unwrap(), Level::new(20).unwrap());
+    k.set_live_actuation(&table).unwrap();
+    assert_eq!(&k.reader().transport().live_actuation.as_ref().unwrap()[..7], &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52]);
 }

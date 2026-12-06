@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use hidapi::{HidApi, HidDevice};
-use mdapex_proto::command::{FEATURE_LEN, Feature, OUTPUT_LEN, Output};
+use mdapex_proto::command::{self, FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 use mdapex_proto::{CONFIG_INTERFACE, CONFIG_USAGE, CONFIG_USAGE_PAGE, PID, PID_BOOTLOADER, VID};
 
 use crate::transport::{ExchangeStats, RawIo, Transport, exchange_raw, feature_payload};
@@ -14,6 +14,9 @@ use crate::{Error, Result};
 pub const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The keyboard's configuration interface (usage page 0xFFC0, usage 1, USB interface 1).
+///
+/// Every report is checked against [`command::validate_output`] / [`command::validate_feature`]
+/// before it reaches hidapi: only the allow-listed reports can be sent through this type.
 pub struct HidTransport {
     device: HidDevice,
     /// Print every report to stderr (set `MDAPEX_TRACE=1`).
@@ -26,7 +29,9 @@ struct Io<'a>(&'a HidDevice);
 impl RawIo for Io<'_> {
     fn write_output(&mut self, report: &[u8; OUTPUT_LEN + 1]) -> Result<()> {
         let n = self.0.write(report)?;
-        if n != report.len() {
+        // hidapi's Windows backend returns 0 when WriteFile completes synchronously: the report
+        // went out. Anything else short is an error.
+        if n != report.len() && n != 0 {
             return Err(Error::Hid(format!("wrote {n} of {} bytes", report.len())));
         }
         Ok(())
@@ -41,7 +46,7 @@ impl HidTransport {
     /// Find and open the configuration interface. Refuses if the bootloader is present, if the
     /// collection is not on interface 1, or if it is missing; never falls back to another
     /// interface.
-    pub fn open() -> Result<HidTransport> {
+    pub(crate) fn open() -> Result<HidTransport> {
         let api = HidApi::new()?;
         if api.device_list().any(|d| d.vendor_id() == VID && d.product_id() == PID_BOOTLOADER) {
             return Err(Error::Bootloader);
@@ -77,8 +82,11 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+impl crate::transport::sealed::Sealed for HidTransport {}
+
 impl Transport for HidTransport {
     fn exchange(&mut self, request: &Output) -> Result<Output> {
+        command::validate_output(request).map_err(Error::Refused)?;
         let r = exchange_raw(&mut Io(&self.device), request, REPLY_TIMEOUT, &mut self.last);
         if self.trace {
             eprintln!("out {}  {:?}", hex(&request[..8]), self.last);
@@ -90,6 +98,7 @@ impl Transport for HidTransport {
     }
 
     fn set_feature(&mut self, report: &Feature) -> Result<()> {
+        command::validate_feature(report).map_err(Error::Refused)?;
         let mut buf = [0u8; FEATURE_LEN + 1];
         buf[1..].copy_from_slice(report);
         if self.trace {

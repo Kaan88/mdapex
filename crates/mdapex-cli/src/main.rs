@@ -1,7 +1,9 @@
-//! `mdapex`: command-line tool for the SteelSeries Apex Pro TKL (2022). Read-only for now: it
-//! identifies the keyboard, backs up the five onboard profiles and shows what is in them.
+//! `mdapex`: command-line tool for the SteelSeries Apex Pro TKL (2022). It identifies the
+//! keyboard, backs up the five onboard profiles and shows what is in them (read-only), and with
+//! `live --write` sends volatile, RAM-only commands. Nothing writes flash.
 
 mod dump;
+mod live;
 mod show;
 mod time;
 
@@ -12,7 +14,11 @@ use clap::{Parser, Subcommand};
 use mdapex_device::{HidTransport, Keyboard, guard};
 
 #[derive(Parser)]
-#[command(name = "mdapex", version, about = "Apex Pro TKL (2022) tool. Read-only: nothing is written to the keyboard.")]
+#[command(
+    name = "mdapex",
+    version,
+    about = "Apex Pro TKL (2022) tool. Read-only, except `live --write` (RAM only, never flash)."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -40,6 +46,15 @@ enum Command {
         /// Also draw the profile's OLED image.
         #[arg(long)]
         oled: bool,
+    },
+    /// Volatile commands (RAM only, no flash): reload a slot, volatile flag, live actuation.
+    /// Without --write, prints what would be sent and changes nothing.
+    Live {
+        /// Actually send. Refuses while any SteelSeries program is running.
+        #[arg(long)]
+        write: bool,
+        #[command(subcommand)]
+        action: live::Action,
     },
 }
 
@@ -73,6 +88,7 @@ fn main() -> ExitCode {
         Command::Info => info(),
         Command::Dump { out } => dump::run(out),
         Command::Show { file, slot, oled } => show::run(file, slot, oled),
+        Command::Live { write, action } => live::run(write, action),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

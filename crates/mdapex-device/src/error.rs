@@ -23,6 +23,18 @@ pub enum Error {
     ReportSize { expected: usize, got: usize },
     /// The keyboard answered, but not as expected.
     Reply(ReplyError),
+    /// Write gate: SteelSeries software is running (these processes).
+    SteelSeriesRunning(Vec<String>),
+    /// Write gate: the process list could not be read, so GG cannot be ruled out.
+    ProcessCheckFailed,
+    /// Write gate: the firmware is not one the write commands were verified on.
+    UnsupportedFirmware(String),
+    /// A slot was not loaded because its contents do not parse as a valid profile.
+    InvalidSlot { index: u8, reason: String },
+    /// The transport refused a report that is not on the allow-list. Nothing was sent.
+    Refused(String),
+    /// A state-changing command failed after it may already have reached the keyboard.
+    MaybeSent { command: String, cause: Box<Error> },
 }
 
 impl fmt::Display for Error {
@@ -57,6 +69,28 @@ impl fmt::Display for Error {
                 write!(f, "report of {got} bytes, expected {expected}")
             }
             Error::Reply(e) => write!(f, "{e}"),
+            Error::SteelSeriesRunning(p) => write!(
+                f,
+                "refusing to write: SteelSeries software is running ({}); quit it (tray icon > Exit) and try again",
+                p.join(", ")
+            ),
+            Error::ProcessCheckFailed => write!(
+                f,
+                "refusing to write: could not list running processes to rule out SteelSeries GG"
+            ),
+            Error::UnsupportedFirmware(v) => write!(
+                f,
+                "refusing to write: firmware {v} is not one this tool was verified on ({})",
+                crate::live::SUPPORTED_FIRMWARE.join(", ")
+            ),
+            Error::InvalidSlot { index, reason } => {
+                write!(f, "refusing to load slot {index}: it is not a valid profile ({reason})")
+            }
+            Error::Refused(why) => write!(f, "not sent: {why}"),
+            Error::MaybeSent { command, cause } => write!(
+                f,
+                "{command} may have been sent; the keyboard's state is unknown ({cause}). `mdapex live --write reload --active-slot <n>` returns to the stored profile"
+            ),
         }
     }
 }

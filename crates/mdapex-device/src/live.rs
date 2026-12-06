@@ -1,0 +1,150 @@
+//! A session that may change the keyboard's **RAM** state: load a profile slot (`B2`), the
+//! volatile flag (`34`), live actuation (`38 61`). Nothing here erases or writes flash; the
+//! command builders for that do not exist, and the HID transport refuses any report that is not
+//! on the allow-list.
+//!
+//! Getting a [`LiveKeyboard`] on real hardware goes through the write gate: no SteelSeries
+//! process may be running (checked again before every command; a failed check refuses), and the
+//! firmware must be on [`SUPPORTED_FIRMWARE`].
+
+use std::time::Duration;
+
+use mdapex_proto::actuation::ActuationTable;
+use mdapex_proto::command::{self, Output};
+use mdapex_proto::flash::Slot;
+use mdapex_proto::profile::Profile;
+
+use crate::guard::{self, ProcessProbe};
+use crate::{Error, HidTransport, Keyboard, MockTransport, Result, Transport};
+
+/// Firmware versions the volatile commands were captured on.
+pub const SUPPORTED_FIRMWARE: &[&str] = &["1.19.7"];
+
+/// Pause after `B2` before the next report. The reply comes after about 19 ms; GG sent its next
+/// command about 50 ms after the reply.
+pub const LOAD_SETTLE: Duration = Duration::from_millis(100);
+
+/// Pause after the (unanswered) `38 61` feature report before the confirming `90` query. GG sent
+/// nothing for seconds after it.
+pub const LIVE_SETTLE: Duration = Duration::from_millis(100);
+
+/// The keyboard, with the volatile commands unlocked. Wraps a read-only [`Keyboard`].
+pub struct LiveKeyboard<T: Transport> {
+    kb: Keyboard<T>,
+    probe: ProcessProbe,
+    firmware: String,
+    settle: bool,
+}
+
+impl LiveKeyboard<HidTransport> {
+    /// Check for SteelSeries software **before** opening the device, then open it and pass the
+    /// rest of the gate. The process probe is always the real one here.
+    pub fn open() -> Result<Self> {
+        guard::require_no_steelseries(guard::any_steelseries_processes)?;
+        LiveKeyboard::new(Keyboard::open()?, guard::any_steelseries_processes)
+    }
+}
+
+impl LiveKeyboard<MockTransport> {
+    /// A session on the mock, with a caller-chosen process probe and no settle pauses.
+    pub fn with_mock(kb: Keyboard<MockTransport>, probe: ProcessProbe) -> Result<Self> {
+        let mut k = LiveKeyboard::new(kb, probe)?;
+        k.settle = false;
+        Ok(k)
+    }
+}
+
+/// Wrap an error from a state-changing command: once the report was handed to the transport, a
+/// failure no longer proves that nothing reached the keyboard.
+fn after_send(command: &str, e: Error) -> Error {
+    match e {
+        // Refused by the allow-list or the gate before anything was written.
+        Error::Refused(_) | Error::SteelSeriesRunning(_) | Error::ProcessCheckFailed => e,
+        cause => Error::MaybeSent { command: command.into(), cause: Box::new(cause) },
+    }
+}
+
+impl<T: Transport> LiveKeyboard<T> {
+    /// Pass the write gate: `probe` must report no SteelSeries process, and the firmware
+    /// (`90`, read-only) must be on [`SUPPORTED_FIRMWARE`]. `probe` runs again before every
+    /// command this session sends.
+    fn new(mut kb: Keyboard<T>, probe: ProcessProbe) -> Result<Self> {
+        guard::require_no_steelseries(probe)?;
+        let firmware = kb.firmware_version()?;
+        if !SUPPORTED_FIRMWARE.contains(&firmware.as_str()) {
+            return Err(Error::UnsupportedFirmware(firmware));
+        }
+        Ok(LiveKeyboard { kb, probe, firmware, settle: true })
+    }
+
+    pub fn firmware(&self) -> &str {
+        &self.firmware
+    }
+
+    /// The read-only operations (firmware, layout, region, slot reads).
+    pub fn reader(&mut self) -> &mut Keyboard<T> {
+        &mut self.kb
+    }
+
+    pub fn into_keyboard(self) -> Keyboard<T> {
+        self.kb
+    }
+
+    fn gate(&self) -> Result<()> {
+        guard::require_no_steelseries(self.probe)
+    }
+
+    fn pause(&self, d: Duration) {
+        if self.settle {
+            std::thread::sleep(d);
+        }
+    }
+
+    /// Load (activate) a profile slot: `B2 <index>`. Loading the **active** slot again is the
+    /// undo for every live change. Loading another slot switches profiles, with unknown
+    /// persistence; callers must make sure `slot` is the active one.
+    ///
+    /// The slot is read first (read-only) and must parse as a valid profile (CRC, schemas);
+    /// otherwise nothing is sent. Returns the raw reply (`B2 00 <x>`, `x` observed = index).
+    pub fn load_profile(&mut self, slot: Slot) -> Result<Output> {
+        let image = self.kb.read_slot(slot)?;
+        if let Err(e) = Profile::parse(&image) {
+            return Err(Error::InvalidSlot { index: slot.index(), reason: e.to_string() });
+        }
+        self.gate()?;
+        let what = format!("b2 {:02x}", slot.index());
+        let reply = self.kb.exchange(&command::load_profile(slot)).map_err(|e| after_send(&what, e))?;
+        command::parse_load_profile(&reply).map_err(|e| after_send(&what, e.into()))?;
+        self.pause(LOAD_SETTLE);
+        Ok(reply)
+    }
+
+    /// Clear the profile volatile flag: `34 00`, as GG sends after a save and at start-up.
+    /// (`34 01` is never sent: it was not captured, and the transports refuse it.)
+    /// Returns the raw reply.
+    pub fn clear_volatile(&mut self) -> Result<Output> {
+        self.gate()?;
+        let what = "34 00";
+        let reply = self.kb.exchange(&command::set_volatile(false)).map_err(|e| after_send(what, e))?;
+        command::parse_set_volatile(&reply).map_err(|e| after_send(what, e.into()))?;
+        Ok(reply)
+    }
+
+    /// Live actuation for all 68 analog keys (`38 61`, main layer): RAM only, undone by
+    /// [`LiveKeyboard::load_profile`] of the active slot. The keyboard does not answer the feature
+    /// report, so after a pause a firmware query (`90`, read-only) confirms it still responds.
+    pub fn set_live_actuation(&mut self, table: &ActuationTable) -> Result<()> {
+        self.gate()?;
+        let what = "38 61 (live actuation)";
+        self.kb.set_feature(&command::live_actuation(table)).map_err(|e| after_send(what, e))?;
+        self.pause(LIVE_SETTLE);
+        let fw = self.kb.firmware_version().map_err(|e| after_send(what, e))?;
+        if fw != self.firmware {
+            return Err(after_send(
+                what,
+                Error::Hid(format!("firmware answered {fw:?} afterwards, {:?} before", self.firmware)),
+            ));
+        }
+        Ok(())
+    }
+}

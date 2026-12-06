@@ -2,7 +2,7 @@
 //!
 //! Pure functions and types only: no HID, no files, no threads. Everything here is testable
 //! without a keyboard. See `PROTOCOL.md` at the repository root for the protocol itself.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod actuation;
 pub mod command;

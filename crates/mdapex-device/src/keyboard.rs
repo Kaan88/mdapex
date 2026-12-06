@@ -1,4 +1,5 @@
-//! A read-only session with the keyboard.
+//! A read-only session with the keyboard. Commands that change state live in
+//! [`crate::live::LiveKeyboard`], a separate type that wraps this one behind the write gate.
 
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,20 @@ fn wait_since(last: Option<Instant>, gap: Duration) {
     }
 }
 
+impl Keyboard<crate::MockTransport> {
+    /// The mock, for fault injection in tests. Only on the mock: on real hardware every report
+    /// goes through the session methods.
+    pub fn transport_mut(&mut self) -> &mut crate::MockTransport {
+        &mut self.transport
+    }
+
+    /// Give up the session and keep the mock (to inspect what it received). Mock only: the HID
+    /// transport is never handed out, so nothing can bypass the session methods and the gate.
+    pub fn into_transport(self) -> crate::MockTransport {
+        self.transport
+    }
+}
+
 impl<T: Transport> Keyboard<T> {
     pub fn new(transport: T, pacing: Pacing) -> Self {
         Keyboard { transport, pacing, last_feature: None, last_command: None }
@@ -55,19 +70,22 @@ impl<T: Transport> Keyboard<T> {
         &self.transport
     }
 
-    pub fn into_transport(self) -> T {
-        self.transport
-    }
 
-    fn exchange(&mut self, request: &command::Output) -> Result<command::Output> {
+    /// Output report and its reply. Crate-private: the read-only methods below and
+    /// [`crate::LiveKeyboard`] are the only callers, each with a fixed builder.
+    pub(crate) fn exchange(&mut self, request: &command::Output) -> Result<command::Output> {
         wait_since(self.last_command, self.pacing.command_gap);
+        // GG never sent an output report sooner than ~15 ms after a feature report.
+        wait_since(self.last_feature, self.pacing.feature_gap);
         let r = self.transport.exchange(request);
         self.last_command = Some(Instant::now());
         r
     }
 
-    fn set_feature(&mut self, report: &command::Feature) -> Result<()> {
+    /// Feature SET. Crate-private, like [`Keyboard::exchange`].
+    pub(crate) fn set_feature(&mut self, report: &command::Feature) -> Result<()> {
         wait_since(self.last_feature, self.pacing.feature_gap);
+        wait_since(self.last_command, self.pacing.command_gap);
         let r = self.transport.set_feature(report);
         self.last_feature = Some(Instant::now());
         r
