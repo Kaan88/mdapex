@@ -9,8 +9,8 @@ use mdapex_proto::{CONFIG_INTERFACE, CONFIG_USAGE, CONFIG_USAGE_PAGE, PID, PID_B
 use crate::transport::{ExchangeStats, RawIo, Transport, exchange_raw, feature_payload};
 use crate::{Error, Result};
 
-/// Reply timeout for the read-only commands (GG's HIDCONFIG uses 10 ms; the erase needs 5 s, but
-/// this crate sends no erase).
+/// Reply timeout for the read-only commands (GG's HIDCONFIG uses 10 ms). The erase would need
+/// [`Transport::exchange_slow`] with 5 s, but the allow-list here refuses it.
 pub const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The keyboard's configuration interface (usage page 0xFFC0, usage 1, USB interface 1).
@@ -86,8 +86,12 @@ impl crate::transport::sealed::Sealed for HidTransport {}
 
 impl Transport for HidTransport {
     fn exchange(&mut self, request: &Output) -> Result<Output> {
+        self.exchange_slow(request, REPLY_TIMEOUT)
+    }
+
+    fn exchange_slow(&mut self, request: &Output, timeout: Duration) -> Result<Output> {
         command::validate_output(request).map_err(Error::Refused)?;
-        let r = exchange_raw(&mut Io(&self.device), request, REPLY_TIMEOUT, &mut self.last);
+        let r = exchange_raw(&mut Io(&self.device), request, timeout, &mut self.last);
         if self.trace {
             eprintln!("out {}  {:?}", hex(&request[..8]), self.last);
             if let Ok(reply) = &r {

@@ -313,6 +313,23 @@ passes; nothing in a later step is attempted before.
 | **M7** | `apex-gui` on `mdshared-ui::host`: read-only first (shows what M2 reads), then editing with preview, then save with the diff sheet | as the library | Same checks as the CLI; a pulled cable mid-operation is reported, not hung |
 | **M8** | Tray, event collection 0xFFC1 (profile switched on the keyboard, on-keyboard actuation changes), GIF playback, RGB daemon | as above | GG stays closed for a week of normal use |
 
+M0.5 status (mock only): `mdapex_device::write::FlashWriter` does steps 4 to 9 of section 5
+against `MockTransport`: backup of all five slots first, read-modify-write check, pre-flight diff,
+GG's `02` (waiting up to 5 s) → 25 × `03` → `B1`, a full read-back, up to three tries with the
+SteelSeries gate before each, then restore of the backup and a session that stays read-only
+(also for volatile commands and a new writer); `34 00` only after a verified write, and `B2`
+only when the written slot is the active one the user named (loading another slot would switch
+profiles). Tests in
+`crates/mdapex-device/tests/flash_write.rs` inject each fault (erase status, lost erase reply,
+failed chunk, chunk refused after the erase, corrupt chunk, `B1` status, failed restore, GG
+starting mid-session, a corrupt chunk only the read-back catches, stale and stray replies). A
+slot whose padding after the profile is not all `FF` is refused, and a failed `B2` / `34 00`
+after a verified write is reported as `WrittenFollowUpFailed` (the slot holds the new profile).
+The writer has no HID constructor and
+the HID allow-list still refuses `02`, `03` and `B1`; enabling them is M4, on the keyboard. Not
+yet modelled: the erase reply's real format (the mock answers `02 <status>`, not captured), GG's
+trailing `90`, and the keyboard's timing for an erase.
+
 M4 notes: choose the slot the user cares about least; keep GG installed until M5 is finished,
 since GG can always rewrite a slot from its own copy of the configuration. Whether a slot other
 than the active one can be written without activating it is unknown (GG was only seen writing

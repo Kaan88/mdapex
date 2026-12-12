@@ -36,6 +36,9 @@ pub struct LiveKeyboard<T: Transport> {
     probe: ProcessProbe,
     firmware: String,
     settle: bool,
+    /// Set when a flash write failed: the session is read-only from then on (DESIGN section 5,
+    /// step 9). Nothing clears it; a new session needs a new [`LiveKeyboard`].
+    stopped: Option<String>,
 }
 
 #[cfg(windows)]
@@ -62,7 +65,7 @@ impl LiveKeyboard<MockTransport> {
 fn after_send(command: &str, e: Error) -> Error {
     match e {
         // Refused by the allow-list or the gate before anything was written.
-        Error::Refused(_) | Error::SteelSeriesRunning(_) | Error::ProcessCheckFailed => e,
+        Error::Refused(_) | Error::SteelSeriesRunning(_) | Error::ProcessCheckFailed | Error::WriterStopped(_) => e,
         cause => Error::MaybeSent { command: command.into(), cause: Box::new(cause) },
     }
 }
@@ -77,7 +80,7 @@ impl<T: Transport> LiveKeyboard<T> {
         if !SUPPORTED_FIRMWARE.contains(&firmware.as_str()) {
             return Err(Error::UnsupportedFirmware(firmware));
         }
-        Ok(LiveKeyboard { kb, probe, firmware, settle: true })
+        Ok(LiveKeyboard { kb, probe, firmware, settle: true, stopped: None })
     }
 
     pub fn firmware(&self) -> &str {
@@ -93,8 +96,21 @@ impl<T: Transport> LiveKeyboard<T> {
         self.kb
     }
 
-    fn gate(&self) -> Result<()> {
+    pub(crate) fn gate(&self) -> Result<()> {
+        if let Some(why) = &self.stopped {
+            return Err(Error::WriterStopped(why.clone()));
+        }
         guard::require_no_steelseries(self.probe)
+    }
+
+    /// Make the session read-only for good: every later state-changing command is refused.
+    pub(crate) fn stop(&mut self, why: String) {
+        self.stopped = Some(why);
+    }
+
+    /// Why the session was stopped, if it was (an earlier flash write failed).
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.as_deref()
     }
 
     fn pause(&self, d: Duration) {

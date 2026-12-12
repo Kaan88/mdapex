@@ -9,6 +9,7 @@ pub mod command;
 pub mod crc;
 pub mod edit;
 pub mod flash;
+pub mod flash_write;
 pub mod keys;
 pub mod oled;
 pub mod profile;

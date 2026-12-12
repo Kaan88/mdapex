@@ -85,6 +85,15 @@ impl<T: Transport> Keyboard<T> {
         r
     }
 
+    /// [`Keyboard::exchange`] with a longer reply timeout (the flash erase). Crate-private.
+    pub(crate) fn exchange_slow(&mut self, request: &command::Output, timeout: Duration) -> Result<command::Output> {
+        wait_since(self.last_command, self.pacing.command_gap);
+        wait_since(self.last_feature, self.pacing.feature_gap);
+        let r = self.transport.exchange_slow(request, timeout);
+        self.last_command = Some(Instant::now());
+        r
+    }
+
     /// Feature SET. Crate-private, like [`Keyboard::exchange`].
     pub(crate) fn set_feature(&mut self, report: &command::Feature) -> Result<()> {
         wait_since(self.last_feature, self.pacing.feature_gap);

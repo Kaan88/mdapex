@@ -52,6 +52,9 @@ GG start-up sequence (✅, `startup` capture): `90`, `F5`, `90`, `F2`, `F5`, 5 �
 Profile save sequence (✅). Only `02`→`03`×25→`B1` is the descriptor's `write_onboard_profile_device_schema_8`; `B2`, `34` and `90` are separate calls GG makes afterwards:
 `02 01 81` → 25 × `03 01 81 f401 <off>` → `B1 01` → `B2 01` → `34 00` → `90`.
 
+The write path in `mdapex_device::write` follows this sequence on the mock only (DESIGN M0.5).
+The erase reply it expects (`02 <status>`) is an assumption: no capture shows it yet.
+
 Reply framing: every reply seen is `<command> <status> <payload>` (`B1 00 01 01`, `B2 00 01`,
 `F5 00 01`, `1F 00 82`). What the payload byte means differs per command; do not assume.
 

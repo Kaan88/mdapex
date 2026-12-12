@@ -7,7 +7,8 @@ per-key RGB and the OLED.
 
 **Status: early.** The protocol is documented. A read-only library and CLI (`mdapex info`, `mdapex dump`, `mdapex show`, `mdapex verify-backup`) work on the keyboard,
 and so do volatile, RAM-only commands behind an explicit flag (`mdapex live --write reload | volatile-off | actuation`):
-live per-key actuation and reloading the active profile. Nothing in this repository writes the keyboard's flash yet.
+live per-key actuation and reloading the active profile. Nothing in this repository writes the keyboard's flash yet:
+the flash write path exists, but only against a mock keyboard in the tests.
 It talks to the keyboard on Windows only; on Linux the workspace builds and its tests run against the mock transport.
 
 - [PROTOCOL.md](PROTOCOL.md): the USB protocol (what's confirmed by capture and what isn't yet)

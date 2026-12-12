@@ -9,7 +9,9 @@
 //!
 //! [`backup`] is the on-disk store of slot images (files only, no keyboard).
 //!
-//! Nothing here erases or writes flash.
+//! [`FlashWriter`] is the gated slot write (erase, chunks, validate, read-back, recovery). It runs
+//! on the mock only: it has no constructor for the HID transport, whose allow-list refuses the
+//! write reports. Nothing here can erase or write the keyboard's flash.
 #![forbid(unsafe_code)]
 
 pub mod backup;
@@ -21,6 +23,7 @@ pub mod keyboard;
 pub mod live;
 pub mod mock;
 pub mod transport;
+pub mod write;
 
 pub use error::{Error, Result};
 #[cfg(windows)]
@@ -29,3 +32,4 @@ pub use keyboard::{Keyboard, Pacing};
 pub use live::LiveKeyboard;
 pub use mock::MockTransport;
 pub use transport::Transport;
+pub use write::FlashWriter;
