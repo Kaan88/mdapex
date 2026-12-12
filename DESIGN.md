@@ -1,6 +1,8 @@
 # Design: a Rust replacement for SteelSeries GG (Apex Pro TKL 2022, 1038:1628, Windows 11)
 
-Status: design only. No crate exists yet. Read `REVIEW.md` first; this design assumes its
+Status (2026-12-12): M0, M0.5 (flash write against the mock only), M1 to M3 and the read-only
+start of M7 are built; see the status notes in sections 4, 8 and README "Next on the PC". Read
+`REVIEW.md` first; this design assumes its
 corrections (100 mapping entries, request/reply on every output report, `90` = firmware version,
 the file-id danger).
 

@@ -129,5 +129,11 @@ byte-identical to the slots before the test:
   the active one, and the second-actuation layer (`38 61 … 02`).
 
 ## Still to verify on hardware
+- Erase `02 01 <fs>` reply: the mock assumes `02 <status>`; GG's capture showed the sequence but
+  the writer's parsing of the reply is unconfirmed. Also how long an erase takes (5 s allowed).
+- Real slots padded with `FF` after the profile (bytes 12324..12500): the flash writer refuses
+  any other padding. The golden test `all_slots_parse_and_reimage_identically` checks it.
+- Profile names of 24 characters (no NUL left): the setters cap names at 23 until seen.
+- `B1` reply bytes 2..3 (`01 01` seen) are not interpreted.
 - RGB direct write `0x40` (Prism did not stream it during the captures; static lighting seems to live in the firmware).
 - OLED `1F 81` bit order (the stored image's order is known, see above).

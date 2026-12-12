@@ -15,6 +15,28 @@ It talks to the keyboard on Windows only; on Linux the workspace builds and its 
 - [DESIGN.md](DESIGN.md): crate layout, safety design, milestones
 - [REVIEW.md](REVIEW.md): an independent review of the protocol notes
 
+## Next on the PC
+
+What is left needs the keyboard, Windows or private dumps. To pick up:
+
+1. `git checkout main && git pull`, then `cargo test --workspace` (also what CI runs).
+2. Put the private dumps in `fixtures/local/` (git-ignored): `slot_80.bin` .. `slot_84.bin`,
+   `save_remap_a_to_b.bin`, `save_remap_a_to_c.bin`, `save_remap_a_to_a.bin`,
+   `save_act_a_2_0.bin`, `save_act_a_1_0.bin`. Run `cargo test --workspace` again: the golden
+   tests then run, including `setters_reproduce_gg_saves` (setters vs GG's saves) and
+   `all_slots_parse_and_reimage_identically`, which also confirms that real slots are padded
+   with `FF` (the flash writer refuses a slot that is not).
+3. With GG closed: `cargo run -p mdapex-cli -- dump`, then
+   `cargo run -p mdapex-cli -- verify-backup <folder it printed>`. Backups made before this
+   version have no CRC manifest and will not load; make a fresh one.
+4. `cargo run -p mdapex-gui` and check the read-only window: Read keyboard, a pulled cable is
+   reported, no console window flashes.
+5. Hardware milestones in DESIGN.md section 8, in order: M3b (OLED `1F 81/82`, RGB `40/41`;
+   builders in `mdapex_proto::pending`), then M4 (identity rewrite of the active slot: needs
+   `02`, `03`, `B1` added to the HID allow-list and a HID constructor for `FlashWriter`, done
+   together with a capture of the erase reply), then M5, M6.
+6. Open guesses to confirm by capture are listed in PROTOCOL.md "Still to verify on hardware".
+
 ## Safety
 
 Writing to the keyboard's flash goes through a gate: all five onboard profiles are backed up
