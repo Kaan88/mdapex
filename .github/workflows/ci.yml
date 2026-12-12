@@ -4,12 +4,19 @@ on:
   push:
   pull_request:
 
+# Build and test only: the token needs no write access.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
     name: ${{ matrix.os }}
+    # Every branch push runs. A pull request from this repository would repeat that run, so only
+    # pull requests from forks run here.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
