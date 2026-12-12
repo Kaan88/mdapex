@@ -8,7 +8,9 @@ use mdapex_proto::{CONFIG_INTERFACE, CONFIG_USAGE, CONFIG_USAGE_PAGE, PID, PID_B
 
 use crate::checked_hid::{CheckedHid, HidSink};
 use crate::guard;
-use crate::transport::{ExchangeOptions, ExchangeStats, Transport, exchange_raw, feature_payload};
+use crate::transport::{
+    ExchangeOptions, ExchangeStats, Transport, exchange_raw, feature_payload, require_quiet_raw,
+};
 use crate::write::FlashPermit;
 use crate::write_lock::WriteLock;
 use crate::{Error, Result};
@@ -24,18 +26,14 @@ pub struct HidTransport {
     /// Print every report to stderr (set `MDAPEX_TRACE=1`).
     trace: bool,
     last: ExchangeStats,
-    _write_lock: Option<WriteLock>,
+    _session_lock: WriteLock,
 }
 
 impl HidSink for HidDevice {
     fn write_output(&mut self, report: &[u8; OUTPUT_LEN + 1]) -> Result<()> {
-        let n = self.write(report)?;
-        // hidapi's Windows backend returns 0 when WriteFile completes synchronously: the report
-        // went out. Anything else short is an error.
-        if n != report.len() && n != 0 {
-            return Err(Error::Hid(format!("wrote {n} of {} bytes", report.len())));
-        }
-        Ok(())
+        // The native backend uses synchronous HidD_SetOutputReport (control SET_REPORT).
+        // Its separate WriteFile path can return with overlapped output still pending.
+        Ok(self.send_output_report(report)?)
     }
 
     fn write_feature(&mut self, report: &[u8; FEATURE_LEN + 1]) -> Result<()> {
@@ -50,7 +48,7 @@ impl HidSink for HidDevice {
 impl HidTransport {
     /// Find and open the unique configuration collection on interface 1. Refuses if the
     /// bootloader is present or if the configuration collection is ambiguous or missing.
-    pub(crate) fn open(write_lock: Option<WriteLock>) -> Result<HidTransport> {
+    pub(crate) fn open(session_lock: WriteLock, writable: bool) -> Result<HidTransport> {
         let api = HidApi::new()?;
         if api
             .device_list()
@@ -88,20 +86,19 @@ impl HidTransport {
             });
         }
         // hidapi's windows-native backend always opens with FILE_SHARE_READ | FILE_SHARE_WRITE
-        // and has no exclusive-open option. The write lock coordinates only mdapex writers.
+        // and has no exclusive-open option. The session lock coordinates mdapex clients.
         let device = api.open_path(info.path())?;
         let trace = std::env::var_os("MDAPEX_TRACE").is_some_and(|v| v != "0");
         Ok(HidTransport {
             io: CheckedHid {
                 sink: device,
                 // The real adapter uses the OS process probe. Test-injected probes only drive mocks.
-                write_probe: write_lock
-                    .as_ref()
-                    .map(|_| guard::any_steelseries_processes as guard::ProcessProbe),
+                write_probe: writable
+                    .then_some(guard::any_steelseries_processes as guard::ProcessProbe),
             },
             trace,
             last: ExchangeStats::default(),
-            _write_lock: write_lock,
+            _session_lock: session_lock,
         })
     }
 
@@ -116,6 +113,10 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl crate::transport::sealed::Sealed for HidTransport {
+    fn require_flash_quiet(&mut self, duration: Duration) -> Result<()> {
+        require_quiet_raw(&mut self.io, duration)
+    }
+
     fn exchange_flash(
         &mut self,
         permit: &FlashPermit,

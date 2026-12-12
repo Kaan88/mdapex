@@ -1,18 +1,19 @@
 //! The gated M4 flash flow against the mock, including its recovery boundaries.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use mdapex_device::backup::Backup;
-use mdapex_device::mock::{Sent, WriteFault};
+use mdapex_device::mock::{ReadFault, Sent, WriteFault};
 use mdapex_device::write::{ATTEMPTS, FlashStep, RESTORE_ATTEMPTS};
 use mdapex_device::{Error, FlashWriter, Keyboard, LiveKeyboard, MockTransport, Pacing};
 use mdapex_proto::command::{OUTPUT_LEN, flash_read};
+use mdapex_proto::edit::Edit;
 use mdapex_proto::flash::{CHUNK_LEN, CHUNKS, IMAGE_LEN, Slot, chunk_offsets};
 use mdapex_proto::flash_write;
-use mdapex_proto::profile::PROFILE_LEN;
+use mdapex_proto::profile::{PROFILE_LEN, Profile};
 
 const TARGET: Slot = Slot::Slot3;
 const OTHER: Slot = Slot::Slot0;
@@ -35,9 +36,21 @@ impl Drop for TempDir {
 
 thread_local! {
     static CLEAR_PROBES: Cell<Option<usize>> = const { Cell::new(None) };
+    static TAMPER_AT: RefCell<Option<(usize, PathBuf)>> = const { RefCell::new(None) };
 }
 
 fn probe() -> Option<Vec<String>> {
+    TAMPER_AT.with(|scheduled| {
+        let mut scheduled = scheduled.borrow_mut();
+        match scheduled.as_mut() {
+            Some((0, path)) => {
+                std::fs::write(path, b"changed during the first attempt").unwrap();
+                scheduled.take();
+            }
+            Some((left, _)) => *left -= 1,
+            None => {}
+        }
+    });
     Some(CLEAR_PROBES.with(|left| match left.get() {
         Some(0) => vec!["SteelSeriesGGClient.exe".into()],
         Some(n) => {
@@ -50,7 +63,7 @@ fn probe() -> Option<Vec<String>> {
 
 fn writer(mock: MockTransport, dir: &TempDir) -> FlashWriter<MockTransport> {
     let live = LiveKeyboard::with_mock(Keyboard::new(mock, Pacing::NONE), probe).unwrap();
-    FlashWriter::begin(live, Slot::Slot1, &dir.0, "test", "mdapex test").unwrap()
+    FlashWriter::begin(live, &dir.0, "test", "mdapex test").unwrap()
 }
 
 fn mutations(t: &MockTransport) -> Vec<&Sent> {
@@ -190,7 +203,7 @@ fn refuses_if_steelseries_starts_during_backup_or_at_erase_boundary() {
     )
     .unwrap();
     CLEAR_PROBES.set(Some(0));
-    let result = FlashWriter::begin(live, Slot::Slot1, &dir.0, "test", "mdapex test");
+    let result = FlashWriter::begin(live, &dir.0, "test", "mdapex test");
     CLEAR_PROBES.set(None);
     assert!(matches!(result, Err(Error::SteelSeriesRunning(_))));
     assert!(!dir.0.exists());
@@ -214,30 +227,29 @@ fn input_drain_failure_is_before_erase_and_stale_erase_reply_cannot_acknowledge_
         w.mock_mut().queue_stale(stale);
     }
     let err = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
-    assert!(matches!(err, Error::StrayReplies { command: 0x02, .. }));
+    assert!(matches!(
+        err,
+        Error::FlashInput {
+            received: Some(0x02),
+            ..
+        }
+    ));
     assert!(mutations(w.mock_mut()).is_empty());
 
     let dir = TempDir::new();
     let mut t = MockTransport::valid_profiles();
-    t.write_faults.push_back(WriteFault::DropEraseReply);
+    t.write_faults.push_back(WriteFault::LateEraseReply);
     let mut w = writer(t, &dir);
-    w.mock_mut().queue_stale(stale);
-    let written = w.prepare_identity(TARGET).unwrap().execute().unwrap();
-    assert_eq!(written.attempts, 2);
-    assert!(written.failures[0].contains("no reply to command 02"));
-    assert!(written.failures[0].contains("Erase may have happened"));
-    assert_eq!(mutations(w.mock_mut()).len(), 1 + 27);
+    let err = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
+    assert!(matches!(err, Error::WriteFailedUnrestored { cause, .. }
+        if cause.contains("no reply to command 02") && cause.contains("Erase may have happened")));
+    assert_eq!(mutations(w.mock_mut()).len(), 1);
 }
 
 #[test]
 fn identity_retry_records_each_failure_phase_and_restarts_the_exact_sequence() {
     for (fault, expected_step, count) in [
-        (WriteFault::EraseStatus(7), FlashStep::Erase, 1),
-        (WriteFault::DropEraseReply, FlashStep::Erase, 1),
-        (WriteFault::FailChunk(5), FlashStep::Chunk(2500), 7),
         (WriteFault::RefuseChunk(5), FlashStep::Chunk(2500), 6),
-        (WriteFault::CorruptChunk(0), FlashStep::Validate, 27),
-        (WriteFault::ValidateStatus(9), FlashStep::Validate, 27),
         (
             WriteFault::CorruptChunkUnnoticed(10),
             FlashStep::ReadBack,
@@ -256,9 +268,6 @@ fn identity_retry_records_each_failure_phase_and_restarts_the_exact_sequence() {
             failure.contains(&expected_step.to_string()),
             "{fault:?}: {failure}"
         );
-        if fault == WriteFault::DropEraseReply {
-            assert!(failure.contains("Erase may have happened"));
-        }
         if expected_step == FlashStep::ReadBack {
             assert!(failure.contains("B1 reply bytes 2 and 3 were 01 01"));
         }
@@ -274,9 +283,11 @@ fn an_unexpected_other_slot_stops_the_session_without_more_erases() {
     t.write_faults.push_back(WriteFault::ChangeOtherSlot(OTHER));
     let mut w = writer(t, &dir);
     let err = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
-    assert!(matches!(err, Error::FlashInterrupted {
-        index: 3, step: FlashStep::Recheck(OTHER), validation: Some((1, 1)), backup, cause,
-    } if backup == dir.0 && matches!(*cause, Error::OtherSlotChanged { index: 0 })));
+    assert!(
+        matches!(err, Error::FlashPeerCheck { index: 3, backup, cause }
+        if backup == dir.0 && cause.contains("slot 0 peer verification failed")
+            && cause.contains("B1 reply bytes 2 and 3 were 01 01"))
+    );
     assert_eq!(mutations(w.mock_mut()).len(), 27);
     assert!(matches!(
         w.into_live().clear_volatile(),
@@ -294,10 +305,15 @@ fn persistent_steelseries_blocks_every_retry_and_automatic_restore() {
         let result = plan.execute();
         CLEAR_PROBES.set(None);
         let err = result.unwrap_err();
+        let gate_failures = if step == FlashStep::Validate {
+            1
+        } else {
+            ATTEMPTS + RESTORE_ATTEMPTS
+        };
         assert!(
             matches!(&err, Error::WriteFailedUnrestored { backup, cause, .. }
             if *backup == dir.0 && cause.contains(&step.to_string())
-                && cause.matches("SteelSeries software is running").count() == ATTEMPTS + RESTORE_ATTEMPTS)
+                && cause.matches("SteelSeries software is running").count() == gate_failures)
         );
         assert_eq!(mutations(w.mock_mut()).len(), count);
         assert!(matches!(
@@ -312,8 +328,7 @@ fn explicit_restore_recovers_a_blank_slot_using_the_original_verified_backup() {
     let baseline = TempDir::new();
     let recovery = TempDir::new();
     let mut t = MockTransport::valid_profiles();
-    t.write_faults
-        .extend([WriteFault::DropEraseReply; ATTEMPTS + RESTORE_ATTEMPTS]);
+    t.write_faults.push_back(WriteFault::DropEraseReply);
     let mut initial = writer(t, &baseline);
     let _ = initial
         .prepare_identity(TARGET)
@@ -334,7 +349,7 @@ fn explicit_restore_recovers_a_blank_slot_using_the_original_verified_backup() {
     for slot in Slot::ALL {
         assert_eq!(restore.mock_mut().slot(slot), baseline.image(slot));
     }
-    assert_eq!(restore.mock_mut().erases(), ATTEMPTS + RESTORE_ATTEMPTS + 1);
+    assert_eq!(restore.mock_mut().erases(), 2);
 }
 
 #[test]
@@ -355,7 +370,7 @@ fn restore_refuses_a_bad_source_and_keeps_the_original_source_in_recovery_errors
     attempt
         .mock_mut()
         .write_faults
-        .extend([WriteFault::FailChunk(0); RESTORE_ATTEMPTS]);
+        .extend([WriteFault::RefuseChunk(0); RESTORE_ATTEMPTS]);
     let err = attempt
         .prepare_restore(TARGET, source.backup().dir())
         .unwrap()
@@ -375,4 +390,306 @@ fn restore_rechecks_source_manifest_and_all_files_before_erasing() {
     std::fs::write(baseline.0.join("slot0.bin"), b"tampered").unwrap();
     assert!(matches!(plan.execute(), Err(Error::Backup(_))));
     assert!(mutations(w.mock_mut()).is_empty());
+}
+
+#[test]
+fn ambiguous_erase_chunk_and_validation_outcomes_never_retry() {
+    for (fault, phase, reports) in [
+        (WriteFault::EraseStatus(7), FlashStep::Erase, 1),
+        (WriteFault::DropEraseReply, FlashStep::Erase, 1),
+        (WriteFault::EraseSendError, FlashStep::Erase, 1),
+        (WriteFault::FailChunk(5), FlashStep::Chunk(2500), 7),
+        (WriteFault::CorruptChunk(0), FlashStep::Validate, 27),
+        (WriteFault::DropValidateReply, FlashStep::Validate, 27),
+        (WriteFault::ValidateSendError, FlashStep::Validate, 27),
+        (WriteFault::ValidateStatus(9), FlashStep::Validate, 27),
+    ] {
+        let dir = TempDir::new();
+        let mut t = MockTransport::valid_profiles();
+        t.write_faults.push_back(fault);
+        let mut w = writer(t, &dir);
+        let err = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
+        assert!(
+            matches!(&err, Error::WriteFailedUnrestored { backup, cause, .. }
+            if *backup == dir.0 && cause.contains(&phase.to_string())),
+            "{err}"
+        );
+        if fault == WriteFault::ValidateStatus(9) {
+            assert!(
+                err.to_string()
+                    .contains("B1 reply bytes 2 and 3 were A5 5A")
+            );
+        }
+        assert_eq!(w.mock_mut().quiet_periods, [Duration::from_secs(1)]);
+        assert_eq!(mutations(w.mock_mut()).len(), reports, "{fault:?}");
+        assert_eq!(w.mock_mut().erases(), 1);
+        assert!(w.stopped().is_some());
+    }
+}
+
+#[test]
+fn unsolicited_input_during_the_one_second_window_refuses_first_erase() {
+    let dir = TempDir::new();
+    let mut mock = MockTransport::valid_profiles();
+    let mut packet = [0; OUTPUT_LEN];
+    packet[0] = 0xB1;
+    mock.input_during_quiet = Some(packet);
+    let mut w = writer(mock, &dir);
+    let err = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
+    assert!(matches!(
+        err,
+        Error::FlashInput {
+            command: None,
+            received: Some(0xB1),
+            ..
+        }
+    ));
+    assert_eq!(w.mock_mut().quiet_periods, [Duration::from_secs(1)]);
+    assert!(mutations(w.mock_mut()).is_empty());
+}
+
+#[test]
+fn full_sweep_keeps_target_mismatch_and_a_higher_peer_failure() {
+    for fault in [
+        WriteFault::ChangeTargetAndPeer(Slot::Slot4),
+        WriteFault::ChangeTargetAndFailPeerRead(Slot::Slot4),
+    ] {
+        let dir = TempDir::new();
+        let mut t = MockTransport::valid_profiles();
+        t.write_faults.push_back(fault);
+        let mut w = writer(t, &dir);
+        let error = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
+        assert!(
+            matches!(&error, Error::FlashPeerCheck { cause, backup, .. }
+            if cause.contains("target read-back") && cause.contains("slot 4 peer verification failed")
+                && *backup == dir.0),
+            "{error}"
+        );
+        assert_eq!(w.mock_mut().erases(), 1);
+        let sent = w.mock_mut().sent();
+        let after_b1 = sent
+            .iter()
+            .position(|r| matches!(r, Sent::Output(p) if p[0] == 0xB1))
+            .unwrap()
+            + 1;
+        let slots: std::collections::BTreeSet<_> = sent[after_b1..]
+            .iter()
+            .filter_map(|r| match r {
+                Sent::SetFeature(p) if p[0] == 0x83 => Some(p[2]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            slots,
+            Slot::ALL.into_iter().map(|slot| slot as u8).collect()
+        );
+    }
+}
+
+#[test]
+fn a_peer_check_before_retry_reads_all_peers_and_preserves_the_first_failure() {
+    let dir = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.write_faults
+        .push_back(WriteFault::RefuseChunkAndChangePeer {
+            chunk: 0,
+            peer: Slot::Slot0,
+        });
+    let mut w = writer(t, &dir);
+    let error = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
+    assert!(
+        matches!(&error, Error::FlashPeerCheck { cause, .. }
+        if cause.contains("write attempt 1") && cause.contains("chunk (03) at byte offset 0")
+            && cause.contains("write attempt 2") && cause.contains("slot 0 peer verification failed")),
+        "{error}"
+    );
+    assert_eq!(w.mock_mut().erases(), 1);
+    let sent = w.mock_mut().sent();
+    let after_erase = sent
+        .iter()
+        .position(|r| matches!(r, Sent::Output(p) if p[0] == 0x02))
+        .unwrap()
+        + 1;
+    assert_reads(
+        &sent[after_erase..],
+        &[Slot::Slot0, Slot::Slot1, Slot::Slot2, Slot::Slot4],
+    );
+}
+
+#[test]
+fn dedicated_restore_accepts_target_set_get_and_status_errors() {
+    let baseline = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &baseline);
+    let source = Backup::load(&baseline.0).unwrap();
+    for fault in [ReadFault::Set, ReadFault::Get, ReadFault::Status(7)] {
+        let mut t = MockTransport::valid_profiles();
+        t.set_slot(TARGET, vec![0xFF; IMAGE_LEN]);
+        t.read_faults[TARGET.index() as usize] = Some(fault);
+        let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), probe).unwrap();
+        let mut w = FlashWriter::begin_recovery(live, TARGET, source.dir()).unwrap();
+        let plan = w.prepare_restore(TARGET, source.dir()).unwrap();
+        let observed = plan
+            .target_read_error()
+            .expect("target read failure was recorded");
+        match fault {
+            ReadFault::Set => assert!(observed.to_string().contains("SET_REPORT")),
+            ReadFault::Get => assert!(observed.to_string().contains("GET_REPORT")),
+            ReadFault::Status(_) => assert!(matches!(observed, Error::Reply(_))),
+        }
+        assert_eq!(plan.execute().unwrap().validation, (1, 1));
+        assert_eq!(w.mock_mut().quiet_periods, [Duration::from_secs(2)]);
+        for slot in Slot::ALL {
+            assert_eq!(w.mock_mut().slot(slot), source.image(slot));
+        }
+    }
+}
+
+#[test]
+fn dedicated_restore_refuses_a_changed_or_unreadable_peer() {
+    let baseline = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &baseline);
+    for changed in [false, true] {
+        let mut t = MockTransport::valid_profiles();
+        t.read_faults[TARGET.index() as usize] = Some(ReadFault::Get);
+        if changed {
+            let mut image = t.slot(OTHER).to_vec();
+            image[0] ^= 1;
+            t.set_slot(OTHER, image);
+        } else {
+            t.read_faults[OTHER.index() as usize] = Some(ReadFault::Status(7));
+        }
+        let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), probe).unwrap();
+        let mut w = FlashWriter::begin_recovery(live, TARGET, &baseline.0).unwrap();
+        let err = w
+            .prepare_restore(TARGET, &baseline.0)
+            .unwrap()
+            .execute()
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FlashPeerCheck { cause, .. } if cause.contains("slot 0 peer verification failed"))
+        );
+        assert!(mutations(w.mock_mut()).is_empty());
+    }
+}
+
+#[test]
+fn identity_requires_every_fresh_image_to_match_baseline() {
+    let baseline = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &baseline);
+    for changed in Slot::ALL {
+        let dir = TempDir::new();
+        let mut t = MockTransport::valid_profiles();
+        let mut image = t.slot(changed).to_vec();
+        image[PROFILE_LEN] ^= 1;
+        t.set_slot(changed, image);
+        let mut w = writer(t, &dir);
+        assert!(
+            matches!(w.prepare_identity_from_baseline(TARGET, &baseline.0), Err(Error::Preflight(cause))
+            if cause.contains(&format!("slot {} differs from the dry-run baseline", changed.index())))
+        );
+        assert!(mutations(w.mock_mut()).is_empty());
+    }
+    let dir = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &dir);
+    assert_eq!(
+        w.prepare_identity_from_baseline(TARGET, &baseline.0)
+            .unwrap()
+            .execute()
+            .unwrap()
+            .attempts,
+        1
+    );
+}
+
+#[test]
+fn failed_edit_restores_the_last_verified_image_and_uses_its_own_backup_path() {
+    let dir = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &dir);
+    let mut first = Profile::parse(w.backup().image(TARGET)).unwrap();
+    first.set_name("last verified").unwrap();
+    w.write_slot(TARGET, &first, &[Edit::Rename]).unwrap();
+    let mut second = first.clone();
+    second.set_name("next edit").unwrap();
+    w.mock_mut()
+        .write_faults
+        .extend([WriteFault::RefuseChunk(0); ATTEMPTS]);
+    let err = w.write_slot(TARGET, &second, &[Edit::Rename]).unwrap_err();
+    let Error::WriteFailedRestored { backup, .. } = err else {
+        panic!("{err}")
+    };
+    assert_ne!(backup, dir.0);
+    assert_eq!(
+        Backup::load(&backup).unwrap().image(TARGET),
+        first.to_image()
+    );
+    assert_eq!(w.mock_mut().slot(TARGET), first.to_image());
+}
+
+#[test]
+fn followups_require_an_active_slot_assertion_for_each_operation() {
+    let dir = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &dir);
+    w.live().load_profile(TARGET).unwrap();
+    let start = w.mock_mut().sent().len();
+    let previous = Profile::parse(w.backup().image(Slot::Slot1)).unwrap();
+    w.write_slot_with_active(Slot::Slot1, &previous, &[], TARGET)
+        .unwrap();
+    let active = Profile::parse(w.backup().image(TARGET)).unwrap();
+    w.write_slot(TARGET, &active, &[]).unwrap();
+    assert!(
+        !w.mock_mut().sent()[start..]
+            .iter()
+            .any(|r| matches!(r, Sent::Output(p) if matches!(p[0], 0x34 | 0xB2)))
+    );
+    w.write_slot_with_active(TARGET, &active, &[], TARGET)
+        .unwrap();
+    assert!(matches!(w.mock_mut().sent().last(), Some(Sent::Output(p)) if p[..2] == [0x34, 0]));
+    assert_eq!(w.mock_mut().active, TARGET.index());
+}
+
+#[test]
+fn a_backup_check_failure_after_erase_preserves_the_original_phase_and_stops() {
+    let dir = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &dir);
+    let image = Profile::parse(w.backup().image(TARGET)).unwrap();
+    w.mock_mut()
+        .write_faults
+        .push_back(WriteFault::RefuseChunk(0));
+    TAMPER_AT.with(|scheduled| scheduled.replace(Some((3, dir.0.join("slot0.bin")))));
+    let err = w.write_slot(TARGET, &image, &[]).unwrap_err();
+    assert!(
+        matches!(&err, Error::WriteFailedUnrestored { cause, .. }
+        if cause.contains("write attempt 1:") && cause.contains("chunk (03) at byte offset 0")
+            && cause.contains("write attempt 2 stopped before erase: backup check failed")
+            && !cause.contains("nothing was written")),
+        "{err}"
+    );
+    assert_eq!(w.mock_mut().erases(), 1);
+}
+
+#[test]
+fn an_edit_after_successful_restore_never_rolls_back_to_a_blank_snapshot() {
+    let baseline = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &baseline);
+    let blank = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.set_slot(TARGET, vec![0xFF; IMAGE_LEN]);
+    let mut w = writer(t, &blank);
+    w.prepare_restore(TARGET, &baseline.0)
+        .unwrap()
+        .execute()
+        .unwrap();
+    assert_eq!(w.backup().image(TARGET), vec![0xFF; IMAGE_LEN]);
+    let verified = w.mock_mut().slot(TARGET).to_vec();
+    let mut edit = Profile::parse(&verified).unwrap();
+    edit.set_name("after restore").unwrap();
+    w.mock_mut()
+        .write_faults
+        .extend([WriteFault::RefuseChunk(0); ATTEMPTS]);
+    let err = w.write_slot(TARGET, &edit, &[Edit::Rename]).unwrap_err();
+    let Error::WriteFailedRestored { backup, .. } = err else {
+        panic!("{err}")
+    };
+    assert_eq!(Backup::load(&backup).unwrap().image(TARGET), verified);
+    assert_eq!(w.mock_mut().slot(TARGET), verified);
 }

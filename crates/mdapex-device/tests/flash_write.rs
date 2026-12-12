@@ -37,7 +37,7 @@ fn gg_running() -> Option<Vec<String>> {
 
 fn writer(t: MockTransport, dir: &TempDir) -> FlashWriter<MockTransport> {
     let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), no_gg).unwrap();
-    FlashWriter::begin(live, Slot::Slot1, &dir.0, "test", "mdapex test").unwrap()
+    FlashWriter::begin(live, &dir.0, "test", "mdapex test").unwrap()
 }
 
 fn a() -> Key {
@@ -94,7 +94,7 @@ fn a_clean_write_follows_gg_and_reads_back() {
     let new = changed(&mut w);
     let start = w.live().mock_mut().sent().len();
     let written = w
-        .write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())])
+        .write_slot_with_active(Slot::Slot1, &new, &[Edit::Actuation(a())], Slot::Slot1)
         .unwrap();
     assert_eq!(written.attempts, 1);
     let fields: Vec<&str> = written.changes.iter().map(|c| c.field.as_str()).collect();
@@ -229,7 +229,7 @@ fn steelseries_starting_blocks_backups_and_writes() {
         gg_later,
     )
     .unwrap();
-    let mut w = FlashWriter::begin(live, Slot::Slot1, &d.0, "t", "t").unwrap();
+    let mut w = FlashWriter::begin(live, &d.0, "t", "t").unwrap();
     let new = changed(&mut w);
     GG.store(true, Ordering::SeqCst);
     assert!(matches!(
@@ -243,7 +243,7 @@ fn steelseries_starting_blocks_backups_and_writes() {
     // A new session on the same keyboard: no backup is taken while GG runs.
     let d2 = TempDir::new();
     assert!(matches!(
-        FlashWriter::begin(w.into_live(), Slot::Slot1, &d2.0, "t", "t"),
+        FlashWriter::begin(w.into_live(), &d2.0, "t", "t"),
         Err(Error::SteelSeriesRunning(_))
     ));
     assert!(!d2.0.exists(), "no backup folder either");
@@ -277,7 +277,8 @@ fn an_inactive_slot_is_written_without_switching_profiles() {
     let mut w = writer(MockTransport::valid_profiles(), &d);
     let mut p = Profile::parse(w.backup().image(Slot::Slot3)).unwrap();
     p.set_name("slot three").unwrap();
-    w.write_slot(Slot::Slot3, &p, &[Edit::Rename]).unwrap();
+    w.write_slot_with_active(Slot::Slot3, &p, &[Edit::Rename], Slot::Slot1)
+        .unwrap();
     let t = mock(w);
     assert_eq!(t.slot(Slot::Slot3), &p.to_image()[..]);
     assert!(
@@ -287,9 +288,10 @@ fn an_inactive_slot_is_written_without_switching_profiles() {
         "no B2"
     );
     assert!(
-        t.sent()
+        !t.sent()
             .iter()
-            .any(|s| matches!(s, Sent::Output(r) if r[0] == 0x34))
+            .any(|s| matches!(s, Sent::Output(r) if r[0] == 0x34)),
+        "clearing the volatile flag would affect the currently active slot"
     );
     assert_eq!(t.active, 1);
 }
@@ -311,7 +313,7 @@ fn a_refusal_after_the_erase_is_recovered_not_ignored() {
 fn a_stopped_session_stays_stopped() {
     let d = TempDir::new();
     let mut t = MockTransport::valid_profiles();
-    t.write_faults.extend([WriteFault::FailChunk(1); 3]);
+    t.write_faults.extend([WriteFault::RefuseChunk(1); 3]);
     let mut w = writer(t, &d);
     let new = changed(&mut w);
     assert!(matches!(
@@ -327,7 +329,7 @@ fn a_stopped_session_stays_stopped() {
     ));
     let d2 = TempDir::new();
     assert!(matches!(
-        FlashWriter::begin(live, Slot::Slot1, &d2.0, "t", "t"),
+        FlashWriter::begin(live, &d2.0, "t", "t"),
         Err(Error::WriterStopped(_))
     ));
     assert!(!d2.0.exists());
@@ -336,13 +338,9 @@ fn a_stopped_session_stays_stopped() {
 #[test]
 fn each_fault_is_recovered_by_a_retry() {
     for fault in [
-        WriteFault::EraseStatus(1),
-        WriteFault::DropEraseReply,
-        WriteFault::FailChunk(0),
-        WriteFault::FailChunk(24),
-        WriteFault::CorruptChunk(7),
+        WriteFault::RefuseChunk(0),
+        WriteFault::RefuseChunk(24),
         WriteFault::CorruptChunkUnnoticed(7),
-        WriteFault::ValidateStatus(2),
     ] {
         let d = TempDir::new();
         let mut t = MockTransport::valid_profiles();
@@ -364,9 +362,9 @@ fn three_failures_restore_the_backup_and_stop() {
     let d = TempDir::new();
     let mut t = MockTransport::valid_profiles();
     t.write_faults.extend([
-        WriteFault::CorruptChunk(3),
-        WriteFault::FailChunk(10),
-        WriteFault::ValidateStatus(1),
+        WriteFault::CorruptChunkUnnoticed(3),
+        WriteFault::RefuseChunk(10),
+        WriteFault::CorruptChunkUnnoticed(1),
     ]);
     let mut w = writer(t, &d);
     let original = w.backup().image(Slot::Slot1).to_vec();
@@ -415,7 +413,7 @@ fn three_failures_restore_the_backup_and_stop() {
 fn a_failed_restore_is_reported_as_such() {
     let d = TempDir::new();
     let mut t = MockTransport::valid_profiles();
-    t.write_faults.extend([WriteFault::FailChunk(1); 5]);
+    t.write_faults.extend([WriteFault::RefuseChunk(1); 5]);
     let mut w = writer(t, &d);
     let new = changed(&mut w);
     let err = w
@@ -434,7 +432,7 @@ fn a_failed_restore_is_reported_as_such() {
 fn a_restore_that_needs_its_second_try_still_restores() {
     let d = TempDir::new();
     let mut t = MockTransport::valid_profiles();
-    t.write_faults.extend([WriteFault::FailChunk(1); 4]);
+    t.write_faults.extend([WriteFault::RefuseChunk(1); 4]);
     let mut w = writer(t, &d);
     let original = w.backup().image(Slot::Slot1).to_vec();
     let new = changed(&mut w);
@@ -517,7 +515,7 @@ fn steelseries_starting_after_the_erase_still_restores() {
     let d = TempDir::new();
     let t = MockTransport::valid_profiles();
     let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), gg_after).unwrap();
-    let mut w = FlashWriter::begin(live, Slot::Slot1, &d.0, "t", "t").unwrap();
+    let mut w = FlashWriter::begin(live, &d.0, "t", "t").unwrap();
     let original = w.backup().image(Slot::Slot1).to_vec();
     let new = changed(&mut w);
     PROBES.store(0, Ordering::SeqCst); // allow the current-slot check, attempt gate and erase
@@ -549,17 +547,24 @@ fn a_stale_erase_reply_is_not_taken_for_this_erase() {
     let mut stale = [0u8; 64];
     stale[0] = 0x02;
     w.live().mock_mut().queue_stale(stale);
-    let written = w
+    let error = w
         .write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())])
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::FlashInput {
+            received: Some(0x02),
+            ..
+        }
+    ));
     assert_eq!(
-        written.attempts, 2,
-        "the first erase failed; the stale OK did not hide that"
+        mock(w).erases(),
+        0,
+        "a queued erase reply blocks the quiet check"
     );
 }
 
-/// Replies to other commands around the erase and `B1` (GG's replies show up on every handle)
-/// are skipped, and the write still verifies.
+/// Flash refuses stray replies because GG's input may be visible on every handle.
 #[test]
 fn stray_replies_during_a_write_are_skipped() {
     let d = TempDir::new();
@@ -568,11 +573,19 @@ fn stray_replies_during_a_write_are_skipped() {
     let mut stray = [0u8; 64];
     stray[0] = 0x90;
     w.live().mock_mut().strays_after_next = vec![stray, stray];
-    let written = w
+    let error = w
         .write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())])
-        .unwrap();
-    assert_eq!(written.attempts, 1);
-    assert_eq!(mock(w).slot(Slot::Slot1), &new.to_image()[..]);
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::WriteFailedUnrestored { cause, .. } if cause.contains("unexpected input opcode 90"))
+    );
+    let t = mock(w);
+    assert_eq!(t.erases(), 1);
+    assert!(
+        !t.sent()
+            .iter()
+            .any(|s| matches!(s, Sent::SetFeature(r) if r[0] == 0x03))
+    );
 }
 
 /// The slot is written and verified, then `B2` fails: the error must say the slot was written
@@ -584,7 +597,7 @@ fn a_failed_follow_up_reports_the_slot_as_written() {
     let new = changed(&mut w);
     w.live().mock_mut().fail_command = Some((0xB2, 1));
     let err = w
-        .write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())])
+        .write_slot_with_active(Slot::Slot1, &new, &[Edit::Actuation(a())], Slot::Slot1)
         .unwrap_err();
     assert!(
         matches!(err, Error::WrittenFollowUpFailed { index: 1, .. }),

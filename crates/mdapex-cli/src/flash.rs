@@ -18,6 +18,9 @@ pub enum Action {
         /// Onboard slot index (0..4).
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..5))]
         slot: u8,
+        /// Verified dry-run backup. Required for an identity write.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
     },
     /// Restore one slot from a verified backup. Requires flash --write.
     Restore {
@@ -32,7 +35,17 @@ pub enum Action {
 
 #[cfg(windows)]
 fn open(backup: &Path, created: &str, tool: &str) -> Result<FlashWriter<HidTransport>> {
-    Ok(FlashWriter::open(None, backup, created, tool)?)
+    Ok(FlashWriter::open(backup, created, tool)?)
+}
+
+#[cfg(windows)]
+fn open_recovery(slot: Slot, source: &Path) -> Result<FlashWriter<HidTransport>> {
+    Ok(FlashWriter::open_recovery(slot, source)?)
+}
+
+#[cfg(not(windows))]
+fn open_recovery(_slot: Slot, _source: &Path) -> Result<FlashWriter<HidTransport>> {
+    Err(crate::NOT_WINDOWS.into())
 }
 
 #[cfg(not(windows))]
@@ -49,77 +62,88 @@ fn failure_message(error: &(dyn std::error::Error + 'static)) -> String {
         Some(Error::WriteFailedUnrestored { index, backup, .. }) => {
             let command = restore_command(*index, backup);
             format!(
-                "{error}\nAfter checking the device and backup, restore the target with\n  {command}"
+                "{error}\nClose other HID clients, reconnect the same keyboard and verify the backup before restoring with\n  {command}"
             )
         }
         Some(Error::WriteFailedRestored { .. }) => error.to_string(),
-        Some(Error::FlashInterrupted { .. }) => {
-            format!("{error}\nStop and investigate the five-slot comparison with read-only checks.")
+        Some(Error::FlashPeerCheck { index, backup, .. }) => {
+            let command = restore_command(*index, backup);
+            format!(
+                "{error}\nInvestigate with read-only checks. If the four peers verify and the target needs recovery, use\n  {command}"
+            )
         }
         _ => format!("stopped before erase ({error}). No flash mutation was sent."),
     }
 }
 
 fn run_inner(write: bool, action: Action) -> Result<()> {
-    let (index, source) = match action {
-        Action::Identity { slot } => (slot, None),
-        Action::Restore { slot, from } if write => (slot, Some(std::path::absolute(from)?)),
+    let (index, baseline, source) = match action {
+        Action::Identity { baseline: None, .. } if write => {
+            return Err("identity writes require --baseline <dry-run-backup>".into());
+        }
+        Action::Identity { slot, baseline } => (slot, baseline, None),
+        Action::Restore { slot, from } if write => (slot, None, Some(std::path::absolute(from)?)),
         Action::Restore { .. } => {
             return Err("restore requires `mdapex flash --write restore`".into());
         }
     };
     let slot = Slot::from_index(index).expect("clap limits the range to 0..=4");
-    let backup =
-        crate::dump::default_dir().map_err(|_| "APPDATA is not set for the flash backup")?;
-    let backup = std::path::absolute(backup)?;
-    let created = crate::time::now_stamp();
-    let tool = format!("mdapex {}", env!("CARGO_PKG_VERSION"));
-    eprintln!("Checking the write gate and backing up all five onboard slots.");
-    let mut writer = open(&backup, &created, &tool)?;
+    let mut writer = if let Some(from) = &source {
+        eprintln!("Checking device identity and the original five-slot recovery backup.");
+        open_recovery(slot, from)?
+    } else {
+        let backup =
+            crate::dump::default_dir().map_err(|_| "APPDATA is not set for the flash backup")?;
+        let backup = std::path::absolute(backup)?;
+        let created = crate::time::now_stamp();
+        let tool = format!("mdapex {}", env!("CARGO_PKG_VERSION"));
+        eprintln!("Checking the write gate and backing up all five onboard slots.");
+        open(&backup, &created, &tool)?
+    };
+    let plan = if let Some(from) = &source {
+        writer.prepare_restore(slot, from)?
+    } else if let Some(baseline) = baseline {
+        writer.prepare_identity_from_baseline(slot, &baseline)?
+    } else {
+        writer.prepare_identity(slot)?
+    };
     {
         let mut out = io::stdout().lock();
         writeln!(
             out,
-            "Firmware {}. Five-slot backup verified in {}",
-            writer.backup().info().device.firmware,
-            backup.display()
+            "Firmware {}. Verified backup in {}",
+            plan.recovery_backup().info().device.firmware,
+            plan.recovery_backup().dir().display()
         )?;
-        if let Some(from) = &source {
-            writeln!(out, "Restore slot {index} from {}", from.display())?;
-        } else {
+        if let Some(error) = plan.target_read_error() {
             writeln!(
                 out,
-                "Identity rewrite of slot {index} using all 12500 original bytes."
+                "Pre-restore read of target slot {index} failed ({error}). All four peers must verify before erase."
             )?;
         }
-        out.flush()?;
-    }
-
-    let plan = match &source {
-        Some(from) => writer.prepare_restore(slot, from)?,
-        None => writer.prepare_identity(slot)?,
-    };
-    {
-        let mut out = io::stdout().lock();
         write_plan(&mut out, &plan)?;
         if source.is_some() {
             writeln!(
                 out,
-                "Explicit restore allows up to {RESTORE_ATTEMPTS} attempts from this verified source."
+                "Explicit restore allows up to {RESTORE_ATTEMPTS} attempts from this verified source when results are unambiguous."
             )?;
         } else {
             writeln!(
                 out,
-                "Identity allows up to {ATTEMPTS} write attempts, then up to {RESTORE_ATTEMPTS} automatic restores from the verified backup."
+                "Identity allows up to {ATTEMPTS} write attempts and {RESTORE_ATTEMPTS} automatic restores when results are unambiguous."
             )?;
         }
-        if !write {
+        if write {
+            write_recovery_notice(&mut out, index, plan.recovery_backup().dir())?;
+        } else {
             writeln!(out, "Dry run complete. No flash mutation sent.")?;
+            out.flush()?;
         }
-        out.flush()?;
     }
     if write {
-        eprintln!("Rechecking the target and backup files before erase.");
+        eprintln!(
+            "Rechecking the backup, the required slot reads and interface quiet before erase."
+        );
         let written = plan.execute()?;
         let (a, b) = written.validation;
         // Sending and verifying have finished by the time this receipt is printed.
@@ -137,6 +161,15 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
         println!("The active profile was not reloaded.");
     }
     Ok(())
+}
+
+fn write_recovery_notice(out: &mut impl Write, index: u8, backup: &Path) -> io::Result<()> {
+    writeln!(
+        out,
+        "Recovery command if the operation is interrupted\n  {}",
+        restore_command(index, backup)
+    )?;
+    out.flush()
 }
 
 /// The displayed headers and data checksums come from the same fixed image used by execute.
@@ -202,7 +235,7 @@ mod tests {
         ] {
             assert!(matches!(
                 crate::Cli::try_parse_from(args).unwrap().command,
-                crate::Command::Flash { write, action: Action::Identity { slot: 4 } } if write == expected_write
+                crate::Command::Flash { write, action: Action::Identity { slot: 4, .. } } if write == expected_write
             ));
         }
         assert!(crate::Cli::try_parse_from(["mdapex", "flash", "identity"]).is_err());
@@ -231,6 +264,54 @@ mod tests {
         assert_eq!(
             restore_command(3, backup),
             r"mdapex flash --write restore --slot 3 --from 'C:\Backups\Operator''s keyboard'"
+        );
+    }
+
+    #[test]
+    fn identity_write_requires_baseline_before_opening_a_session() {
+        let missing = Action::Identity {
+            slot: 3,
+            baseline: None,
+        };
+        assert!(
+            run_inner(true, missing)
+                .unwrap_err()
+                .to_string()
+                .contains("--baseline")
+        );
+        assert!(matches!(
+            crate::Cli::try_parse_from(["mdapex", "flash", "--write", "identity", "--slot", "3", "--baseline", "dry-run"])
+                .unwrap().command,
+            crate::Command::Flash { write: true, action: Action::Identity { slot: 3, baseline: Some(path) } }
+            if path == Path::new("dry-run")
+        ));
+    }
+
+    #[test]
+    fn recovery_notice_flushes_the_exact_command() {
+        #[derive(Default)]
+        struct Output {
+            bytes: Vec<u8>,
+            flushed: bool,
+        }
+        impl Write for Output {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+        let mut out = Output::default();
+        let backup = Path::new(r"C:\Backups\pre-write");
+        write_recovery_notice(&mut out, 3, backup).unwrap();
+        assert!(out.flushed);
+        assert!(
+            String::from_utf8(out.bytes)
+                .unwrap()
+                .contains(&restore_command(3, backup))
         );
     }
 

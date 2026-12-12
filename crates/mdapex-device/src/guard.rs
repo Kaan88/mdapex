@@ -65,39 +65,105 @@ fn process_names() -> Option<Vec<String>> {
     None
 }
 
-#[cfg(windows)]
-fn process_names() -> Option<Vec<String>> {
-    // Full path: a bare "tasklist" would resolve through the current directory first.
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let exe = std::path::PathBuf::from(root)
-        .join("System32")
-        .join("tasklist.exe");
-    // CREATE_NO_WINDOW: a GUI-subsystem caller (mdapex-gui) would otherwise flash a console.
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new(exe)
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+#[cfg(any(windows, test))]
+fn bounded_probe<T: Send + 'static>(
+    busy: &'static std::sync::atomic::AtomicBool,
+    timeout: std::time::Duration,
+    probe: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    let deadline = Instant::now() + timeout;
+    if busy.swap(true, Ordering::AcqRel) {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let names: Vec<String> = text
-        .lines()
-        .filter_map(|l| l.split(',').next())
-        .map(|n| n.trim_matches('"').to_string())
-        .filter(|n| !n.is_empty())
-        .collect();
-    // tasklist always lists at least itself and the System process; an empty list means the
-    // output was not what this parser expects.
-    (!names.is_empty()).then_some(names)
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("mdapex-process-probe".into())
+        .spawn(move || {
+            let result = probe();
+            busy.store(false, Ordering::Release);
+            let _ = send.send(result);
+        })
+        .is_err()
+    {
+        busy.store(false, Ordering::Release);
+        return None;
+    }
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let result = receive.recv_timeout(remaining).ok().flatten();
+    (Instant::now() <= deadline).then_some(result).flatten()
+}
+
+#[cfg(windows)]
+fn process_names() -> Option<Vec<String>> {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    bounded_probe(&BUSY, Duration::from_millis(500), windows::process_names)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    pub(super) fn process_names() -> Option<Vec<String>> {
+        // SAFETY: flags select the process snapshot and the returned handle is owned on success.
+        let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: the successful API call transfers ownership of the handle.
+        let _snapshot = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the snapshot is open and entry is a writable structure with its size set.
+        if unsafe { Process32FirstW(handle, &mut entry) } == 0 {
+            return None;
+        }
+        let mut names = Vec::new();
+        loop {
+            let end = entry.szExeFile.iter().position(|&word| word == 0)?;
+            names.push(String::from_utf16_lossy(&entry.szExeFile[..end]));
+            // SAFETY: same live handle and size-initialized structure as Process32FirstW.
+            if unsafe { Process32NextW(handle, &mut entry) } == 0 {
+                // SAFETY: GetLastError reads the immediately preceding API call's thread status.
+                return (unsafe { GetLastError() } == ERROR_NO_MORE_FILES).then_some(names);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_process_probe_times_out_and_refuses_a_second_worker() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::Duration;
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (release, wait) = mpsc::channel::<bool>();
+        let observed = bounded_probe(&BUSY, Duration::from_millis(20), move || {
+            Some(wait.recv().unwrap())
+        });
+        assert_eq!(observed, None);
+        assert_eq!(
+            bounded_probe::<()>(&BUSY, Duration::from_millis(20), || panic!(
+                "extra probe worker"
+            )),
+            None
+        );
+        release.send(true).unwrap();
+    }
 
     #[test]
     fn write_gate_refuses_steelseries_and_unknown() {

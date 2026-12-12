@@ -46,6 +46,12 @@ pub enum Error {
     Timeout { command: u8 },
     /// Too many replies to other commands arrived before the expected one.
     StrayReplies { command: u8, strays: Vec<u8> },
+    /// Unsolicited or malformed input makes flash reply attribution unsafe.
+    FlashInput {
+        command: Option<u8>,
+        received: Option<u8>,
+        before_send: bool,
+    },
     /// A report of an unexpected size came back.
     ReportSize { expected: usize, got: usize },
     /// The keyboard answered, but not as expected.
@@ -101,6 +107,12 @@ pub enum Error {
         backup: std::path::PathBuf,
         cause: String,
     },
+    /// A peer was unreadable or different. Earlier attempt diagnostics are retained.
+    FlashPeerCheck {
+        index: u8,
+        backup: std::path::PathBuf,
+        cause: String,
+    },
     /// Volatile follow-up failed after the flash image was verified.
     WrittenFollowUpFailed {
         index: u8,
@@ -146,6 +158,18 @@ impl fmt::Display for Error {
             Error::ReportSize { expected, got } => {
                 write!(f, "report of {got} bytes, expected {expected}")
             }
+            Error::FlashInput {
+                command, received, ..
+            } => {
+                match received {
+                    Some(opcode) => write!(f, "unexpected input opcode {opcode:02X}")?,
+                    None => f.write_str("malformed input report")?,
+                }
+                match command {
+                    Some(opcode) => write!(f, " during flash exchange {opcode:02X}"),
+                    None => f.write_str(" during the required flash quiet period"),
+                }
+            }
             Error::Reply(e) => write!(f, "{e}"),
             Error::SteelSeriesRunning(p) => write!(
                 f,
@@ -158,7 +182,7 @@ impl fmt::Display for Error {
             ),
             Error::WriteSessionBusy => write!(
                 f,
-                "another mdapex write session is running. Close it before trying again"
+                "another mdapex keyboard session is running. Close it before trying again"
             ),
             Error::WriteLockUnavailable(e) => {
                 write!(f, "could not acquire the mdapex write-session lock ({e})")
@@ -177,7 +201,7 @@ impl fmt::Display for Error {
                 cause,
                 recovery,
             } => write!(f, "{command} may have been sent ({cause}). {recovery}"),
-            Error::Backup(e) => write!(f, "backup: {e}; nothing was written"),
+            Error::Backup(e) => write!(f, "backup check failed: {e}"),
             Error::Preflight(e) => write!(f, "{e}; nothing was written"),
             Error::SlotChanged { index } => write!(
                 f,
@@ -228,7 +252,16 @@ impl fmt::Display for Error {
                 cause,
             } => write!(
                 f,
-                "Slot {index} could not be restored. It may be empty or damaged. This session is read-only. Recovery backup in {}.\n{cause}",
+                "Automatic writes stopped for slot {index}. It may be empty or damaged. This session is read-only. Recovery backup in {}.\n{cause}",
+                backup.display()
+            ),
+            Error::FlashPeerCheck {
+                index,
+                backup,
+                cause,
+            } => write!(
+                f,
+                "Stopped flash operations for slot {index} after a peer check failed. Recovery backup in {}.\n{cause}",
                 backup.display()
             ),
             Error::WrittenFollowUpFailed { index, step, cause } => write!(

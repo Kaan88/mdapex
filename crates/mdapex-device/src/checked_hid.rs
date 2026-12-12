@@ -4,7 +4,9 @@ use mdapex_proto::command::{self, FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 use std::time::Duration;
 
 use crate::guard::{self, ProcessProbe};
-use crate::transport::{ExchangeStats, RawIo, exchange_raw_with};
+use crate::transport::{
+    ExchangeStats, RawIo, ReplyPolicy, exchange_raw_with, reject_pending_flash_input,
+};
 use crate::write::FlashPermit;
 use crate::{Error, Result};
 
@@ -51,9 +53,9 @@ impl<I: HidSink> CheckedHid<I> {
             self,
             payload,
             timeout,
-            false,
+            ReplyPolicy::Flash,
             stats,
-            Self::write_framed_output,
+            |io, payload| io.write_framed_output(payload, true),
         )
     }
 
@@ -72,10 +74,13 @@ impl<I: HidSink> CheckedHid<I> {
         self.sink.write_feature(&report)
     }
 
-    fn write_framed_output(&mut self, payload: &Output) -> Result<()> {
+    fn write_framed_output(&mut self, payload: &Output, flash: bool) -> Result<()> {
         let mut report = [0; OUTPUT_LEN + 1];
         report[1..].copy_from_slice(payload);
         self.check_write(payload[0])?;
+        if flash {
+            reject_pending_flash_input(self, payload[0])?;
+        }
         self.sink.write_output(&report)
     }
 }
@@ -83,7 +88,7 @@ impl<I: HidSink> CheckedHid<I> {
 impl<I: HidSink> RawIo for CheckedHid<I> {
     fn write_output(&mut self, payload: &Output) -> Result<()> {
         command::validate_output(payload).map_err(Error::Refused)?;
-        self.write_framed_output(payload)
+        self.write_framed_output(payload, false)
     }
 
     fn read_input(&mut self, buf: &mut [u8; OUTPUT_LEN + 1], timeout_ms: i32) -> Result<usize> {
@@ -112,10 +117,12 @@ mod tests {
         start_gg_on_read: bool,
         echo_output: bool,
         pending_reply: Option<u8>,
+        input_after_probe: bool,
     }
 
     thread_local! {
         static GG_RUNNING: Cell<bool> = const { Cell::new(false) };
+        static PROBE_FINISHED: Cell<bool> = const { Cell::new(false) };
     }
 
     impl HidSink for Recorder {
@@ -139,6 +146,11 @@ mod tests {
         ) -> Result<usize> {
             if self.start_gg_on_read {
                 GG_RUNNING.set(true);
+            }
+            if self.input_after_probe && PROBE_FINISHED.replace(false) {
+                buf.fill(0);
+                buf[0] = 0x02;
+                return Ok(OUTPUT_LEN);
             }
             if let Some(command) = self.pending_reply.take() {
                 buf.fill(0);
@@ -225,6 +237,37 @@ mod tests {
             assert!(matches!(io.set_feature(&report), Err(Error::Refused(_))));
         }
         assert!(io.sink.reports.is_empty());
+    }
+
+    #[test]
+    fn stale_same_opcode_arriving_during_the_probe_never_reaches_the_sink() {
+        with_test_flash_permit(Slot::Slot1, |permit| {
+            let mut io = CheckedHid {
+                sink: Recorder {
+                    input_after_probe: true,
+                    ..Default::default()
+                },
+                write_probe: Some(|| {
+                    PROBE_FINISHED.set(true);
+                    Some(Vec::new())
+                }),
+            };
+            let result = io.exchange_flash(
+                permit,
+                &flash_write::erase(Slot::Slot1),
+                Duration::from_millis(20),
+                &mut ExchangeStats::default(),
+            );
+            assert!(matches!(
+                result,
+                Err(Error::FlashInput {
+                    command: Some(0x02),
+                    received: Some(0x02),
+                    before_send: true,
+                })
+            ));
+            assert!(io.sink.reports.is_empty());
+        });
     }
 
     #[test]

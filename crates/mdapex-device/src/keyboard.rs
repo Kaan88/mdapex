@@ -11,6 +11,8 @@ use crate::HidTransport;
 use crate::guard::ProcessProbe;
 use crate::transport::ExchangeOptions;
 use crate::write::FlashPermit;
+#[cfg(windows)]
+use crate::write_lock::WriteLock;
 use crate::{Result, Transport};
 
 /// Minimum gaps between reports. GG's HIDCONFIG asks for 13 ms between flash feature reports
@@ -45,7 +47,12 @@ pub struct Keyboard<T: Transport> {
 impl Keyboard<HidTransport> {
     /// Open the real keyboard with hardware pacing.
     pub fn open() -> Result<Self> {
-        Ok(Keyboard::new(HidTransport::open(None)?, Pacing::HARDWARE))
+        WriteLock::open_session(WriteLock::acquire, |lock| {
+            Ok(Keyboard::new(
+                HidTransport::open(lock, false)?,
+                Pacing::HARDWARE,
+            ))
+        })
     }
 }
 
@@ -73,6 +80,10 @@ impl Keyboard<crate::MockTransport> {
 }
 
 impl<T: Transport> Keyboard<T> {
+    pub(crate) fn require_flash_quiet(&mut self, duration: Duration) -> Result<()> {
+        self.transport.require_flash_quiet(duration)
+    }
+
     pub fn new(transport: T, pacing: Pacing) -> Self {
         Keyboard {
             transport,

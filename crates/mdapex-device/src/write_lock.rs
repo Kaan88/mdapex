@@ -1,4 +1,4 @@
-//! Exclusive ownership of the mdapex write-session name within the Windows session.
+//! Exclusive ownership of the mdapex configuration-session name within the Windows session.
 
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
@@ -12,6 +12,13 @@ pub(crate) struct WriteLock {
 }
 
 impl WriteLock {
+    pub(crate) fn open_session<T>(
+        acquire: impl FnOnce() -> Result<Self>,
+        open: impl FnOnce(Self) -> Result<T>,
+    ) -> Result<T> {
+        open(acquire()?)
+    }
+
     pub(crate) fn acquire() -> Result<Self> {
         Self::named(r"Local\mdapex-keyboard")
     }
@@ -54,5 +61,20 @@ mod tests {
         ));
         drop(lock);
         assert!(WriteLock::named(&name).is_ok());
+    }
+
+    #[test]
+    fn reader_cannot_open_between_a_writers_set_and_get() {
+        let name = format!(r"Local\mdapex-reader-test-{}", std::process::id());
+        let acquire = || WriteLock::named(&name);
+        let writer = WriteLock::open_session(acquire, Ok).unwrap();
+        assert!(matches!(
+            WriteLock::open_session(acquire, |_| -> Result<()> {
+                panic!("reader reached the device")
+            }),
+            Err(Error::WriteSessionBusy)
+        ));
+        drop(writer);
+        assert!(WriteLock::open_session(acquire, |_| Ok(())).is_ok());
     }
 }

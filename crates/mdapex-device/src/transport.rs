@@ -13,6 +13,8 @@ pub(crate) mod sealed {
 
     /// Only this crate's transports ([`crate::HidTransport`], [`crate::MockTransport`]) exist.
     pub trait Sealed {
+        fn require_flash_quiet(&mut self, duration: Duration) -> Result<()>;
+
         fn exchange_flash(
             &mut self,
             permit: &FlashPermit,
@@ -102,6 +104,23 @@ pub fn feature_payload(buf: &[u8], n: usize) -> Result<Feature> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_observation_does_not_finish_early_on_empty_reads() {
+        struct NoInput;
+        impl RawIo for NoInput {
+            fn write_output(&mut self, _: &Output) -> Result<()> {
+                panic!("the quiet observation may only read input");
+            }
+            fn read_input(&mut self, _: &mut [u8; OUTPUT_LEN + 1], _: i32) -> Result<usize> {
+                Ok(0)
+            }
+        }
+        let quiet = Duration::from_millis(5);
+        let started = Instant::now();
+        require_quiet_raw(&mut NoInput, quiet).unwrap();
+        assert!(started.elapsed() >= quiet);
+    }
 
     #[test]
     fn input_with_and_without_report_id() {
@@ -242,17 +261,60 @@ pub(crate) fn exchange_raw(
         io,
         request,
         timeout,
-        observe_trailing,
+        ReplyPolicy::Ordinary { observe_trailing },
         stats,
         RawIo::write_output,
     )
+}
+
+pub(crate) enum ReplyPolicy {
+    Ordinary { observe_trailing: bool },
+    Flash,
+}
+
+/// Fail on unsolicited traffic, including input queued before the observation started.
+pub(crate) fn require_quiet_raw(io: &mut impl RawIo, duration: Duration) -> Result<()> {
+    let mut buf = [0u8; OUTPUT_LEN + 1];
+    let deadline = Instant::now() + duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let n = io.read_input(&mut buf, remaining.as_millis().max(1) as i32)?;
+        if n != 0 {
+            return Err(Error::FlashInput {
+                command: None,
+                received: input_payload(&buf, n).ok().map(|report| report[0]),
+                before_send: true,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+    }
+}
+
+/// Check again after the process probe, which can take longer than the initial input drain.
+pub(crate) fn reject_pending_flash_input(io: &mut impl RawIo, command: u8) -> Result<()> {
+    let mut buf = [0u8; OUTPUT_LEN + 1];
+    let n = io.read_input(&mut buf, 0).map_err(|error| {
+        Error::Refused(format!(
+            "flash input check before {command:02X} failed ({error})"
+        ))
+    })?;
+    if n == 0 {
+        return Ok(());
+    }
+    Err(Error::FlashInput {
+        command: Some(command),
+        received: input_payload(&buf, n).ok().map(|report| report[0]),
+        before_send: true,
+    })
 }
 
 pub(crate) fn exchange_raw_with<I: RawIo>(
     io: &mut I,
     request: &Output,
     timeout: Duration,
-    observe_trailing: bool,
+    policy: ReplyPolicy,
     stats: &mut ExchangeStats,
     write_output: impl FnOnce(&mut I, &Output) -> Result<()>,
 ) -> Result<Output> {
@@ -265,6 +327,13 @@ pub(crate) fn exchange_raw_with<I: RawIo>(
             break;
         }
         stats.drained.push(buf[..n.min(buf.len())].to_vec());
+        if matches!(policy, ReplyPolicy::Flash) {
+            return Err(Error::FlashInput {
+                command: Some(command),
+                received: input_payload(&buf, n).ok().map(|report| report[0]),
+                before_send: true,
+            });
+        }
         if stats.drained.len() > MAX_DRAIN {
             return Err(too_many(command, &stats.drained));
         }
@@ -288,6 +357,13 @@ pub(crate) fn exchange_raw_with<I: RawIo>(
             }
             result => {
                 stats.strays.push(buf[..n.min(buf.len())].to_vec());
+                if matches!(policy, ReplyPolicy::Flash) {
+                    return Err(Error::FlashInput {
+                        command: Some(command),
+                        received: result.ok().map(|report| report[0]),
+                        before_send: false,
+                    });
+                }
                 result?;
             }
         }
@@ -295,7 +371,12 @@ pub(crate) fn exchange_raw_with<I: RawIo>(
             return Err(too_many(command, &stats.strays));
         }
     };
-    if observe_trailing {
+    if matches!(
+        policy,
+        ReplyPolicy::Ordinary {
+            observe_trailing: true
+        }
+    ) {
         let deadline = Instant::now() + TRAILING_TIMEOUT;
         while stats.trailing.len() < MAX_DRAIN {
             let left = deadline.saturating_duration_since(Instant::now());

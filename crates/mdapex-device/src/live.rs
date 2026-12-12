@@ -63,10 +63,11 @@ impl LiveKeyboard<HidTransport> {
     /// Check for SteelSeries software **before** opening the device, then open it and pass the
     /// rest of the gate. The process probe is always the real one here.
     pub fn open() -> Result<Self> {
-        let lock = WriteLock::acquire()?;
-        guard::require_no_steelseries(guard::any_steelseries_processes)?;
-        let keyboard = Keyboard::new(HidTransport::open(Some(lock))?, Pacing::HARDWARE);
-        LiveKeyboard::new(keyboard, guard::any_steelseries_processes)
+        WriteLock::open_session(WriteLock::acquire, |lock| {
+            guard::require_no_steelseries(guard::any_steelseries_processes)?;
+            let keyboard = Keyboard::new(HidTransport::open(lock, true)?, Pacing::HARDWARE);
+            LiveKeyboard::new(keyboard, guard::any_steelseries_processes)
+        })
     }
 }
 

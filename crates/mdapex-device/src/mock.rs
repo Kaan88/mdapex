@@ -25,8 +25,8 @@ use mdapex_proto::profile::Profile;
 
 use crate::guard::{self, ProcessProbe};
 use crate::transport::{
-    ExchangeOptions, ExchangeStats, RawIo, Transport, exchange_raw, exchange_raw_with,
-    input_payload,
+    ExchangeOptions, ExchangeStats, RawIo, ReplyPolicy, Transport, exchange_raw, exchange_raw_with,
+    input_payload, reject_pending_flash_input, require_quiet_raw,
 };
 use crate::write::FlashPermit;
 use crate::{Error, Result};
@@ -48,6 +48,9 @@ pub enum WriteFault {
     EraseStatus(u8),
     /// The erase happens but its reply never comes.
     DropEraseReply,
+    /// The acknowledgement would arrive after a subsequent erase's input drain.
+    LateEraseReply,
+    EraseSendError,
     /// The `n`th chunk (0..25) fails in the HID layer and is not stored.
     FailChunk(usize),
     /// The `n`th chunk is stored with one byte flipped.
@@ -57,10 +60,28 @@ pub enum WriteFault {
     CorruptChunkUnnoticed(usize),
     /// `B1` answers with this status.
     ValidateStatus(u8),
+    DropValidateReply,
+    ValidateSendError,
     /// The `n`th chunk is refused before it is sent (as an allow-list would), after the erase.
     RefuseChunk(usize),
+    RefuseChunkAndChangePeer {
+        chunk: usize,
+        peer: Slot,
+    },
     /// An unrelated slot changes just before B1 answers.
     ChangeOtherSlot(Slot),
+    /// B1 reports success despite corruption of the target and a peer.
+    ChangeTargetAndPeer(Slot),
+    /// A failed target read-back is accompanied by a peer read error.
+    ChangeTargetAndFailPeerRead(Slot),
+}
+
+/// A read-only 83 transaction failure for one slot.
+#[derive(Clone, Copy, Debug)]
+pub enum ReadFault {
+    Set,
+    Get,
+    Status(u8),
 }
 
 pub struct MockTransport {
@@ -92,6 +113,10 @@ pub struct MockTransport {
     pub write_faults: VecDeque<WriteFault>,
     /// The reply timeout the last erase (`02`) was sent with.
     pub erase_timeout: Option<Duration>,
+    /// Read faults by slot, active until cleared or the mock finishes writing that slot.
+    pub read_faults: [Option<ReadFault>; 5],
+    pub input_during_quiet: Option<Output>,
+    pub quiet_periods: Vec<Duration>,
     /// The fault of the write in progress.
     fault: WriteFault,
     chunks_seen: usize,
@@ -126,19 +151,41 @@ impl MockTransport {
                 }
                 let slot = Self::slot_of_file(request[2]);
                 self.slots[slot.index() as usize] = vec![0xFF; IMAGE_LEN];
-                if self.fault == WriteFault::DropEraseReply {
+                if matches!(
+                    self.fault,
+                    WriteFault::DropEraseReply | WriteFault::LateEraseReply
+                ) {
                     return None;
                 }
                 Some(reply(&[0x02, 0]))
             }
             _ => {
                 if let WriteFault::ValidateStatus(s) = self.fault {
-                    return Some(reply(&[0xB1, s]));
+                    return Some(reply(&[0xB1, s, 0xA5, 0x5A]));
+                }
+                if self.fault == WriteFault::DropValidateReply {
+                    return None;
                 }
                 let slot = Slot::from_index(request[1]).expect("validated");
                 let blind = matches!(self.fault, WriteFault::CorruptChunkUnnoticed(_));
                 if let WriteFault::ChangeOtherSlot(other) = self.fault {
                     self.slots[other.index() as usize][0] ^= 1;
+                }
+                match self.fault {
+                    WriteFault::ChangeTargetAndPeer(other) => {
+                        self.slots[other.index() as usize][0] ^= 1
+                    }
+                    WriteFault::ChangeTargetAndFailPeerRead(other) => {
+                        self.read_faults[other.index() as usize] = Some(ReadFault::Get);
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    self.fault,
+                    WriteFault::ChangeTargetAndPeer(_) | WriteFault::ChangeTargetAndFailPeerRead(_)
+                ) {
+                    self.slots[slot.index() as usize][0] ^= 1;
+                    return Some(reply(&[0xB1, 0, 1, 1]));
                 }
                 match Profile::parse(self.slot(slot)) {
                     Err(_) if !blind => Some(reply(&[0xB1, 0x01])),
@@ -170,6 +217,9 @@ impl MockTransport {
             live_actuation: None,
             write_faults: VecDeque::new(),
             erase_timeout: None,
+            read_faults: [None; 5],
+            input_during_quiet: None,
+            quiet_periods: Vec::new(),
             fault: WriteFault::None,
             chunks_seen: 0,
             input: VecDeque::new(),
@@ -300,9 +350,23 @@ impl Io<'_> {
         if let Some(probe) = self.1 {
             guard::require_no_steelseries(probe)?;
         }
+        if flash {
+            reject_pending_flash_input(self, request[0])?;
+        }
         self.0.sent.push(Sent::Output(*request));
         let answer = if flash {
-            self.0.answer_write(request)
+            let late_erase = request[0] == 0x02 && self.0.fault == WriteFault::LateEraseReply;
+            let answer = self.0.answer_write(request);
+            if matches!(
+                (request[0], self.0.fault),
+                (0x02, WriteFault::EraseSendError) | (0xB1, WriteFault::ValidateSendError)
+            ) {
+                return Err(Error::Hid("mock: flash output completion unknown".into()));
+            }
+            if late_erase {
+                self.0.input.push_back(reply(&[0x02, 0]));
+            }
+            answer
         } else {
             self.0.answer(request)?
         };
@@ -336,6 +400,12 @@ impl RawIo for Io<'_> {
 }
 
 impl crate::transport::sealed::Sealed for MockTransport {
+    fn require_flash_quiet(&mut self, duration: Duration) -> Result<()> {
+        self.quiet_periods.push(duration);
+        self.input.extend(self.input_during_quiet.take());
+        require_quiet_raw(&mut Io(self, None), Duration::ZERO)
+    }
+
     fn exchange_flash(
         &mut self,
         permit: &FlashPermit,
@@ -353,7 +423,7 @@ impl crate::transport::sealed::Sealed for MockTransport {
             &mut Io(self, Some(permit.mock_probe())),
             request,
             Duration::from_millis(20),
-            false,
+            ReplyPolicy::Flash,
             &mut stats,
             |io, request| io.send(request, true),
         );
@@ -366,6 +436,12 @@ impl crate::transport::sealed::Sealed for MockTransport {
         permit.validate_feature(report)?;
         guard::require_no_steelseries(permit.mock_probe())?;
         let n = self.chunks_seen;
+        if let WriteFault::RefuseChunkAndChangePeer { chunk, peer } = self.fault
+            && chunk == n
+        {
+            self.slots[peer.index() as usize][0] ^= 1;
+            return Err(Error::Refused(format!("mock: chunk {n} refused")));
+        }
         if self.fault == WriteFault::RefuseChunk(n) {
             return Err(Error::Refused(format!("mock: chunk {n} refused")));
         }
@@ -378,6 +454,9 @@ impl crate::transport::sealed::Sealed for MockTransport {
         let slot = Self::slot_of_file(report[2]);
         let dst = &mut self.slots[slot.index() as usize][offset..offset + CHUNK_LEN];
         dst.copy_from_slice(&report[9..9 + CHUNK_LEN]);
+        if offset + CHUNK_LEN == IMAGE_LEN {
+            self.read_faults[slot.index() as usize] = None;
+        }
         if self.fault == WriteFault::CorruptChunk(n)
             || self.fault == WriteFault::CorruptChunkUnnoticed(n)
         {
@@ -423,7 +502,14 @@ impl Transport for MockTransport {
             0x83 => {
                 let offset =
                     u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
-                self.pending_read = Some((Self::slot_of_file(report[2]), offset));
+                let slot = Self::slot_of_file(report[2]);
+                if matches!(
+                    self.read_faults[slot.index() as usize],
+                    Some(ReadFault::Set)
+                ) {
+                    return Err(Error::Hid("mock: slot SET_REPORT failed".into()));
+                }
+                self.pending_read = Some((slot, offset));
             }
             _ => unreachable!("validated feature report"),
         }
@@ -437,7 +523,11 @@ impl Transport for MockTransport {
         };
         let mut r = [0u8; FEATURE_LEN];
         r[0] = 0x83;
-        r[1] = self.status();
+        r[1] = match self.read_faults[slot.index() as usize] {
+            Some(ReadFault::Get) => return Err(Error::Hid("mock: slot GET_REPORT failed".into())),
+            Some(ReadFault::Status(status)) => status,
+            _ => self.status(),
+        };
         r[2..2 + CHUNK_LEN].copy_from_slice(&self.slot(slot)[offset..offset + CHUNK_LEN]);
         Ok(r)
     }
