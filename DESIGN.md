@@ -151,6 +151,15 @@ Implementation: **`zerocopy` 0.8** over a `#[repr(C, packed)]` struct whose memb
 - Setters that touch derived fields keep them consistent, as GG's converter does: changing a
   meta-layer mapping updates `meta_keys_phys_hids_msk`; the last six `button_mappings` are
   read-only.
+- Status: `set_name`, `set_remap` (normal layer only) and `set_actuation` exist and re-seal the
+  CRC; `mdapex_proto::edit` names changes per field and key and runs the pre-flight check of
+  section 5 step 6. The meta layer is refused until a capture shows how GG updates its mask;
+  so are remapping Fn and the OLED keys, and names of 24 characters (no terminator left). The
+  pre-flight check also refuses edits a setter would refuse and slot padding that is not FF.
+  It also holds changed bytes to the setters' value rules (mapping `51 <key code> 00 00 00`,
+  a threshold pair from the table, a zero-padded 1..23 character name), not only to their place.
+  A fixture test checks the setters against GG's saves byte for byte (runs where the private
+  dumps are).
 
 ## 5. Safety design
 
