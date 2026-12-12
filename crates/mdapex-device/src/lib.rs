@@ -12,6 +12,7 @@
 
 mod error;
 pub mod guard;
+#[cfg(windows)]
 pub mod hid;
 pub mod keyboard;
 pub mod live;
@@ -19,6 +20,7 @@ pub mod mock;
 pub mod transport;
 
 pub use error::{Error, Result};
+#[cfg(windows)]
 pub use hid::HidTransport;
 pub use keyboard::{Keyboard, Pacing};
 pub use live::LiveKeyboard;

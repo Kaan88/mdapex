@@ -11,7 +11,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use mdapex_device::{HidTransport, Keyboard, guard};
+use mdapex_device::{Keyboard, LiveKeyboard};
+#[cfg(windows)]
+use mdapex_device::{HidTransport, guard};
+/// Off Windows no keyboard is ever opened: [`open`] and [`open_live`] fail first. The mock only
+/// fills the type parameter.
+#[cfg(not(windows))]
+use mdapex_device::MockTransport as HidTransport;
 
 #[derive(Parser)]
 #[command(
@@ -60,8 +66,12 @@ enum Command {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(not(windows))]
+const NOT_WINDOWS: &str = "the keyboard is only supported on Windows";
+
 /// Open the keyboard, warning (not refusing: everything here is read-only) when SteelSeries
 /// software is running, since its traffic can interleave with ours.
+#[cfg(windows)]
 fn open() -> Result<Keyboard<HidTransport>> {
     match guard::steelseries_processes() {
         Some(p) if !p.is_empty() => eprintln!(
@@ -72,6 +82,22 @@ fn open() -> Result<Keyboard<HidTransport>> {
         None => eprintln!("warning: could not list processes to check for SteelSeries GG"),
     }
     Ok(Keyboard::open()?)
+}
+
+#[cfg(not(windows))]
+fn open() -> Result<Keyboard<HidTransport>> {
+    Err(NOT_WINDOWS.into())
+}
+
+/// Open the keyboard for volatile commands (the write gate runs inside).
+#[cfg(windows)]
+fn open_live() -> Result<LiveKeyboard<HidTransport>> {
+    Ok(LiveKeyboard::open()?)
+}
+
+#[cfg(not(windows))]
+fn open_live() -> Result<LiveKeyboard<HidTransport>> {
+    Err(NOT_WINDOWS.into())
 }
 
 fn info() -> Result<()> {

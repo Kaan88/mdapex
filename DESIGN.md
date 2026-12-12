@@ -84,6 +84,8 @@ command that touches a slot's flash additionally requires `--write-slot <n>`.
   request/reply, younger), raw `windows-sys` calls written by hand (about 300 lines of unsafe;
   keep as the fallback if hidapi misbehaves with the 645-byte feature report, since the trait
   makes the swap local).
+- `hidapi` is a Windows-only dependency: off Windows the device crate builds with the mock
+  transport only (for tests and CI), and its process check fails closed, so writes refuse.
 
 ### Selecting the interface
 Enumerate VID `0x1038`, PID `0x1628`, keep the entry with `usage_page == 0xFFC0 && usage == 0x0001`.

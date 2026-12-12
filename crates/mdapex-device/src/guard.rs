@@ -54,11 +54,25 @@ pub fn require_no_steelseries(probe: ProcessProbe) -> Result<()> {
     }
 }
 
+/// No process lister off Windows: `None`, so the write gate refuses (fail closed).
+#[cfg(not(windows))]
+fn process_names() -> Option<Vec<String>> {
+    None
+}
+
+#[cfg(windows)]
 fn process_names() -> Option<Vec<String>> {
     // Full path: a bare "tasklist" would resolve through the current directory first.
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let exe = std::path::PathBuf::from(root).join("System32").join("tasklist.exe");
-    let out = std::process::Command::new(exe).args(["/FO", "CSV", "/NH"]).output().ok()?;
+    // CREATE_NO_WINDOW: a GUI-subsystem caller (mdapex-gui) would otherwise flash a console.
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(exe)
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -89,6 +103,17 @@ mod tests {
         assert!(is_any_steelseries("SteelSeriesGGEZ.exe"));
         assert!(is_any_steelseries("SteelSeriesSonar.exe"));
         assert!(!is_any_steelseries("explorer.exe"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_the_probe_fails_closed() {
+        assert_eq!(steelseries_processes(), None);
+        assert_eq!(any_steelseries_processes(), None);
+        assert!(matches!(
+            require_no_steelseries(any_steelseries_processes),
+            Err(Error::ProcessCheckFailed)
+        ));
     }
 
     #[test]

@@ -103,6 +103,7 @@ impl From<ReplyError> for Error {
     }
 }
 
+#[cfg(windows)]
 impl From<hidapi::HidError> for Error {
     fn from(e: hidapi::HidError) -> Self {
         Error::Hid(e.to_string())
