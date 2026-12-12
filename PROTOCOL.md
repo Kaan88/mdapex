@@ -13,7 +13,7 @@ Status: ✅ = confirmed in a capture, 📄 = from the descriptor only.
   - **Feature** reports, 644 data bytes (645 with ID): `SET_REPORT wValue=0x0300 wIndex=1`.
   - **Output/input** reports ("HIDIO"), 64 data bytes (65 with ID): `wValue=0x0200`.
 - The first data byte is the **command**.
-- Every output report gets a reply on interrupt IN `0x82`: the command echoed back plus a status byte (the erase reply takes about 130 ms). Feature writes get no reply.
+- Captured output replies arrive on interrupt IN `0x82` with the command echoed back plus a status byte (the erase reply takes about 130 ms). Captured feature writes get no reply. See M3b below for the commands awaiting hardware tests.
 - Pace flash feature writes about 13–15 ms apart (GG's HIDCONFIG setting, which is host-side and not sent over USB).
 - **On the host side (hidapi 2.6, `windows-native` backend, Windows 11; verified on hardware with `mdapex`, 2026-12-06):**
   - Output: write 65 bytes, `buf[0] = 0`, then the 64-byte payload.
@@ -41,10 +41,10 @@ Status: ✅ = confirmed in a capture, 📄 = from the descriptor only.
 | `38 66 <en>` | output | | rapid tap (SOCD) enable | 📄 |
 | `38 67 <n> (i,hid1,hid2,mode\|0x80 if both,0,0)×n` | output | | rapid tap pairs | 📄 |
 | `38 83 00 <640 bytes>` | feature | | set the OLED image stored in the profile | 📄 |
-| `1F 81 <640 bytes>` | feature | | **OLED direct write** (temporary) | 📄 |
-| `1F 82` | output | reply `1F 00 82` (status **before** the sub-command echo) | OLED: stop direct write, back to the profile image; GG sends it at start-up | ✅ seen in start-up capture, not sent by mdapex |
-| `40 <n> (hid,r,g,b)×n` | feature | | **per-key RGB direct write** | 📄 |
-| `41` | output | | clear direct RGB (back to onboard lighting) | 📄 |
+| `1F 81 <640 bytes>` | feature | 2 zero bytes after the frame | **OLED direct write** (temporary) | 📄 M3b code ready, hardware check pending |
+| `1F 82` | output | reply `1F 00 82` (status **before** the sub-command echo) | OLED: stop direct write, back to the profile image; GG sends it at start-up | Seen in GG start-up capture, mdapex hardware check pending |
+| `40 <n> (hid,r,g,b)×n` | feature | one or more distinct LED keys, zero padded | **per-key RGB direct write** | 📄 M3b code ready, hardware check pending |
+| `41` | output | zero padded, reply undocumented | clear direct RGB (back to onboard lighting) | 📄 M3b code ready, hardware check pending |
 | `F2 00` | output→input | reply `F2 00 01` | read layout ID (= 1) | ✅ |
 
 GG start-up sequence (✅, `startup` capture): `90`, `F5`, `90`, `F2`, `F5`, 5 × 25 `83` reads, then `1F 82`, `B2 01`, `34 00`, `90`.
@@ -113,7 +113,16 @@ u32 crc        // stm32-crc over everything above
 ## OLED
 128×40 pixels, 1 bit per pixel = 640 bytes. The image stored in a profile (blob 2010..2650) is **row-major, 16 bytes per row, MSB = leftmost pixel, 1 = lit** ✅ (slot 0x81 renders to a clean logo and the word "zoo"). Whether `1F 81` uses the same packing is 📄.
 GIFs are sent as frames at up to 10 FPS.
-Code: `mdapex-proto::oled` packs and unpacks this format (`Frame`), and converts grey or RGBA images to it (fit to 128×40, threshold or Floyd–Steinberg dither). The `1F 81`, `1F 82` and `38 83` builders are in `mdapex-proto::pending`: the transport refuses them until a hardware check. Still unverified: `1F 81`'s bit order (it sends the stored-image packing as is), how long a direct image stays up, and whether `38 83` writes flash.
+`mdapex-proto::oled` packs and unpacks this format (`Frame`) and converts grey or RGBA images to it (fit to 128×40, threshold or Floyd–Steinberg dither). The direct commands are available in `mdapex-proto::command`. The CLI defaults to stored-image packing and can send each byte's bits in reverse order with `--lsb-first`. `38 83` stays in `mdapex-proto::pending` and is refused by the transport because it may write flash.
+
+## Volatile OLED and RGB (M3b)
+
+Code ready for the [hardware test](docs/m3b-test-plan.md). The four reports use the same
+firmware and SteelSeries process gate as M3 and are checked by the HID allow-list before sending.
+`1F 81` and `40` use feature SET followed by the read-only `90 00` liveness query. The CLI uses
+the captured `1F 00 82` reply for OLED restore and prints any matching `41` input report as raw
+bytes. If `41` times out, it reports that the command may have been sent. The keyboard's visible
+lighting determines whether the restore took effect.
 
 ## Volatile commands on hardware (M3, `mdapex live`, 2026-12-06) ✅
 GG fully quit. Each step was followed by a dump of all five slots, and every dump was
@@ -135,5 +144,5 @@ byte-identical to the slots before the test:
   any other padding. The golden test `all_slots_parse_and_reimage_identically` checks it.
 - Profile names of 24 characters (no NUL left): the setters cap names at 23 until seen.
 - `B1` reply bytes 2..3 (`01 01` seen) are not interpreted.
-- RGB direct write `0x40` (Prism did not stream it during the captures; static lighting seems to live in the firmware).
-- OLED `1F 81` bit order (the stored image's order is known, see above).
+- RGB direct write `40`: key addressing, omitted keys, colour persistence, and any reply. Confirm `41` restores onboard lighting and record its reply if present.
+- OLED `1F 81`: bit order, image persistence, and any reply. Confirm `1F 82` restores the profile image when sent by mdapex.

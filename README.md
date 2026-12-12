@@ -14,6 +14,26 @@ It talks to the keyboard on Windows only; on Linux the workspace builds and its 
 - [PROTOCOL.md](PROTOCOL.md): the USB protocol (what's confirmed by capture and what isn't yet)
 - [DESIGN.md](DESIGN.md): crate layout, safety design, milestones
 - [REVIEW.md](REVIEW.md): an independent review of the protocol notes
+- [M3b hardware test plan](docs/m3b-test-plan.md)
+
+## Volatile CLI commands
+
+Use `mdapex live --write <command>` to send a report. The write gate requires supported firmware
+and checks that all SteelSeries processes have exited. Without `--write`, `live` previews the
+operation. The OLED and RGB previews run without opening the keyboard.
+
+| Command | Effect |
+|---|---|
+| `reload --active-slot N` | Reload the active profile slot. |
+| `volatile-off` | Clear the profile's volatile flag. |
+| `actuation --active-slot N --key KEY --mm DEPTH` | Change one key's actuation depth in RAM. |
+| `oled-test [--lsb-first]` | Show the asymmetric OLED orientation pattern. |
+| `oled-image <path> [--threshold N \| --dither] [--lsb-first]` | Fit a PNG to 128×40 and show it temporarily. |
+| `oled-restore` | Return to the profile OLED image. |
+| `rgb-key <KEY> <RRGGBB>` | Set one key's temporary colour, for example `rgb-key A FF0000`. |
+| `rgb-clear` | Return to onboard lighting. |
+
+The OLED and RGB commands are ready for the M3b hardware test.
 
 ## Next on the PC
 
@@ -31,8 +51,8 @@ What is left needs the keyboard, Windows or private dumps. To pick up:
    version have no CRC manifest and will not load; make a fresh one.
 4. `cargo run -p mdapex-gui` and check the read-only window: Read keyboard, a pulled cable is
    reported, no console window flashes.
-5. Hardware milestones in DESIGN.md section 8, in order: M3b (OLED `1F 81/82`, RGB `40/41`;
-   builders in `mdapex_proto::pending`), then M4 (identity rewrite of the active slot: needs
+5. Hardware milestones in DESIGN.md section 8, in order: [M3b](docs/m3b-test-plan.md)
+   (OLED `1F 81/82`, RGB `40/41`), then M4 (identity rewrite of the active slot: needs
    `02`, `03`, `B1` added to the HID allow-list and a HID constructor for `FlashWriter`, done
    together with a capture of the erase reply), then M5, M6.
 6. Open guesses to confirm by capture are listed in PROTOCOL.md "Still to verify on hardware".

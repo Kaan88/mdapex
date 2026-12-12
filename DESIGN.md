@@ -319,7 +319,7 @@ passes; nothing in a later step is attempted before.
 | **M1** | Open + identify: enumerate, select 0xFFC0, `90`, `F2`, `F5` | 3 output reports, all read-only queries GG itself sends | Prints `1.19.7`, layout id, region; reply framing as in C1; GG-running check works |
 | **M2** | Read all five slots with `83`; `apexctl backup` | 125 feature set/get pairs, read-only | Every slot passes CRC and schema checks; slot 1 equals C1's blob (and `batch2 save1` if untouched since); two consecutive backups are identical |
 | **M3** | Volatile, no flash: `B2 <active>` (reload), `34`, live actuation `38 61` layer 0 | commands GG was captured sending | Key A actuates at the new depth; `B2` restores it; a re-read of all slots is unchanged |
-| **M3b** | Volatile, uncaptured: `1F 81` / `1F 82` OLED, `40` / `41` RGB | 📄 commands, RAM only | Picture appears with correct orientation; `1F 82` returns to the profile image; one key lights; `41` clears; slots unchanged. *Status: builders exist in `mdapex-proto::pending`, not sendable until verified* |
+| **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | RAM only, under `live --write` | Picture appears with correct orientation, `1F 82` returns to the profile image, one key lights, `41` clears, and all five slots match the backup. *Status: code ready, not yet checked on hardware. See the [test plan](docs/m3b-test-plan.md).* |
 | **M4** | First flash write: **identity rewrite** of one slot (the bytes just read), full gate, read-back | erase + 25 chunks + `B1` | Read-back equals the backup; the other four slots unchanged; keyboard behaves the same. Then the smallest real change: rename, verify, rename back |
 | **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
 | **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged. *Status: builders for `38 61` layer 2 and `38 62/65/66/67` exist in `mdapex-proto::pending`, not sendable until verified* |
@@ -369,9 +369,11 @@ evidence, so do that one first.
 5. `B1` reply bytes 2..3 (`01 01`): provoke nothing; just record them for other slots at M4.
 6. Behaviour of an invalid slot (what `B1` answers, what `B2` does). Do not provoke on purpose;
    only observe if a write ever fails.
-7. `1F 81` bit order and whether a direct image persists until `1F 82` or times out.
-8. `40`: whether colours hold until `41` or decay without a keep-alive, and the maximum key
-   count per report (91 keys x 4 + 2 = 366 bytes fits in 644).
+7. `1F 81` bit order, whether a direct image persists until `1F 82` or times out, and whether
+   it produces a reply. The M3b CLI tries either bit order with an ASCII preview.
+8. `40`: whether colours hold until `41` or decay without a keep-alive, what omitted keys do,
+   and the maximum key count the firmware accepts (91 keys x 4 + 2 = 366 bytes fits in 644).
+   Check for replies to `40` and `41` and record their raw bytes if present.
 9. Whether live commands require `34 01` first, and what `34` changes that is observable.
 10. hidapi specifics: where the command echo lands in the read buffer with report ID 0.
 
