@@ -6,6 +6,8 @@
 //! actuation level of each analog key of one slot. Which slot is active is not known (no read-only
 //! command reports it), so the model never claims one.
 
+use std::time::Duration;
+
 use mdapex_proto::actuation::Level;
 use mdapex_proto::flash::Slot;
 use mdapex_proto::keys::Key;
@@ -73,7 +75,8 @@ pub struct DeviceInfo {
 }
 
 /// What the device thread reports, in the order it happens. One read is `Started`, `Info`, up to
-/// five `Slot`s, `Finished`. Errors are text: the model only shows them.
+/// five `Slot`s, `Finished`; a read that went wrong in an unexpected way (a panic) sends `Failed`
+/// before its `Finished`. Errors are text: the model only shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceResult {
     Started,
@@ -83,8 +86,20 @@ pub enum DeviceResult {
         slot: Slot,
         image: Result<Vec<u8>, String>,
     },
+    Failed(String),
     Finished,
 }
+
+/// How long a read may go without a result from the device thread before the window gives up on
+/// it (DESIGN M7: a pulled cable is reported, not hung). Each result restarts the wait; the
+/// longest step, one slot of 25 paced chunks, takes about a second.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the window shows when the watchdog runs out.
+pub const NO_ANSWER: &str = "the keyboard did not answer";
+
+/// Which device thread the state listens to: results tagged with an older one are dropped.
+pub type ThreadId = u64;
 
 /// One analog key's stored actuation. `level` is `None` when the stored thresholds match no known
 /// level.
@@ -154,6 +169,8 @@ pub struct AppState {
     /// The slot the Actuation page shows (chosen on the Profiles page). Not the active slot:
     /// that one is unknown.
     pub shown_slot: Slot,
+    /// The device thread whose results count ([`AppState::new_thread`]).
+    pub thread: ThreadId,
 }
 
 impl Default for AppState {
@@ -171,7 +188,44 @@ impl AppState {
             error: None,
             slots: std::array::from_fn(|_| SlotState::Unread),
             shown_slot: Slot::Slot0,
+            thread: 0,
         }
+    }
+
+    /// A new device thread replaces the old one: from now on only results tagged with the id
+    /// returned here count, so a thread that was given up on cannot change the state any more.
+    pub fn new_thread(&mut self) -> ThreadId {
+        self.thread += 1;
+        self.thread
+    }
+
+    /// [`apply`](Self::apply) a result from device thread `thread`. Returns false (and changes
+    /// nothing) when that thread was replaced.
+    pub fn apply_from(&mut self, thread: ThreadId, r: DeviceResult) -> bool {
+        if thread != self.thread {
+            return false;
+        }
+        self.apply(r);
+        true
+    }
+
+    /// Whether the watchdog should run: exactly while a read is under way. The window restarts it
+    /// at each result of the current thread and stops it when this turns false.
+    pub fn watching(&self) -> bool {
+        self.busy
+    }
+
+    /// The watchdog ran out: the keyboard did not answer within [`ANSWER_TIMEOUT`]. Reports it
+    /// and ends the read. Returns true when a read was under way, in which case the window starts
+    /// a new device thread ([`new_thread`](Self::new_thread)) and abandons the stuck one; false
+    /// (nothing changed) for a watchdog that came after the read had ended.
+    pub fn no_answer(&mut self) -> bool {
+        if !self.busy {
+            return false;
+        }
+        self.busy = false;
+        self.error = Some(NO_ANSWER.into());
+        true
     }
 
     /// Fold one result from the device thread into the state.
@@ -198,6 +252,7 @@ impl AppState {
                 };
                 self.slots[slot.index() as usize] = state;
             }
+            DeviceResult::Failed(e) => self.error = Some(e),
             DeviceResult::Finished => self.busy = false,
         }
     }
@@ -217,7 +272,8 @@ impl AppState {
         true
     }
 
-    /// The device thread is gone (it should not be): nothing is busy any more.
+    /// The device thread is gone (it should not be): nothing is busy any more. The window starts
+    /// a new one.
     pub fn device_lost(&mut self) {
         self.busy = false;
         self.error = Some("the device thread stopped".into());
@@ -533,5 +589,54 @@ pub(crate) mod tests {
         s.device_lost();
         assert!(s.can_read());
         assert!(s.status_line().contains("device thread stopped"));
+    }
+
+    #[test]
+    fn a_failed_read_keeps_what_was_read_and_shows_the_error() {
+        let mut s = AppState::new();
+        s.apply(DeviceResult::Started);
+        s.apply(DeviceResult::Info(Ok(info())));
+        s.apply(DeviceResult::Failed("the read failed unexpectedly (boom)".into()));
+        s.apply(DeviceResult::Finished);
+        assert!(s.can_read());
+        assert_eq!(
+            s.status_line(),
+            "Firmware 1.19.7, layout 1, region 2. Error: the read failed unexpectedly (boom)"
+        );
+    }
+
+    #[test]
+    fn the_watchdog_runs_while_busy_and_reports_no_answer() {
+        let mut s = AppState::new();
+        let first = s.new_thread();
+        assert!(!s.watching());
+        assert!(!s.no_answer(), "a watchdog after the read ended changes nothing");
+        assert_eq!(s.error, None);
+        assert!(s.begin_read());
+        assert!(s.watching());
+        assert!(s.apply_from(first, DeviceResult::Started));
+        assert!(s.apply_from(first, DeviceResult::Info(Ok(info()))));
+        assert!(s.watching());
+        // The keyboard stops answering mid-read.
+        assert!(s.no_answer());
+        assert!(!s.watching());
+        assert!(s.can_read());
+        assert!(s.status_line().ends_with("Error: the keyboard did not answer"), "{}", s.status_line());
+        assert_eq!(s.slot_line(Slot::Slot0), "Slot 0: not read");
+        // The window replaces the thread; the stuck one's late results are dropped.
+        let second = s.new_thread();
+        assert_ne!(first, second);
+        assert!(!s.apply_from(first, DeviceResult::Slot { slot: Slot::Slot0, image: Ok(valid_image("late")) }));
+        assert!(!s.apply_from(first, DeviceResult::Finished));
+        assert_eq!(s.slots[0], SlotState::Unread);
+        assert!(s.status_line().contains("did not answer"));
+        // A new read on the new thread works and clears the error.
+        assert!(s.begin_read());
+        assert!(!s.apply_from(first, DeviceResult::Finished), "a stale Finished does not end it");
+        assert!(s.watching());
+        assert!(s.apply_from(second, DeviceResult::Started));
+        assert_eq!(s.error, None);
+        assert!(s.apply_from(second, DeviceResult::Finished));
+        assert!(!s.watching());
     }
 }

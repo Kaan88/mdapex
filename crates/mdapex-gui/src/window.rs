@@ -20,11 +20,15 @@ use mdshared_ui::theme::{DARK, LIGHT, Palette};
 use mdshared_ui::window;
 
 use crate::device::{self, DeviceThread, Request};
-use crate::model::{AppState, DeviceResult, Page};
+use crate::model::{self, AppState, DeviceResult, Page, ThreadId};
 
 pub enum Msg {
-    Device(DeviceResult),
+    /// A result, tagged with the device thread that sent it.
+    Device(ThreadId, DeviceResult),
 }
+
+/// The named timer that gives up on a read the keyboard does not answer.
+const WATCHDOG: &str = "device-watchdog";
 
 /// Every place a press can land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +60,17 @@ const TEXT: f32 = 13.0;
 fn slot_row(slot: Slot, width: f32) -> Rect {
     let y = CONTENT_Y + LINE_H + 8.0 + slot.index() as f32 * ROW_H;
     Rect::new(MARGIN, y, (width - 2.0 * MARGIN).max(0.0), ROW_H - 2.0)
+}
+
+/// The maximize button's rectangle for the system's snap layouts, off the resize band when the
+/// window is restored.
+fn max_button(w: f32, maximized: bool) -> Rect {
+    let mut max = caption(w, WinButton::Max);
+    if !maximized {
+        max.y += window::EDGE;
+        max.h -= window::EDGE;
+    }
+    max
 }
 
 fn caption(w: f32, b: WinButton) -> Rect {
@@ -104,6 +119,28 @@ impl Gui {
         None
     }
 
+    /// Start a device thread, abandoning the one before (if any): its results no longer count and
+    /// it sends nothing more.
+    fn start_device(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.device = None;
+        let id = self.state.new_thread();
+        let proxy = cx.proxy();
+        match DeviceThread::spawn(device::Hid, move |r| proxy.send(Msg::Device(id, r))) {
+            Ok(d) => self.device = Some(d),
+            Err(e) => self.state.error = Some(format!("could not start the device thread: {e}")),
+        }
+    }
+
+    /// Run the watchdog while a read is under way, restarting its wait; stop it otherwise.
+    fn watch(&self, cx: &mut Cx<'_, Msg>) {
+        if self.state.watching() {
+            let at = cx.now() + model::ANSWER_TIMEOUT;
+            cx.timer_at(WATCHDOG, at);
+        } else {
+            cx.cancel_timer(WATCHDOG);
+        }
+    }
+
     fn read(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.state.begin_read() {
             return;
@@ -114,7 +151,9 @@ impl Gui {
             .is_some_and(|d| d.request(Request::ReadAll));
         if !sent {
             self.state.device_lost();
+            self.start_device(cx);
         }
+        self.watch(cx);
         cx.request_redraw_all();
     }
 
@@ -192,10 +231,11 @@ impl App for Gui {
     type Message = Msg;
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        let proxy = cx.proxy();
-        match DeviceThread::spawn(device::Hid, move |r| proxy.send(Msg::Device(r))) {
-            Ok(d) => self.device = Some(d),
-            Err(e) => self.state.error = Some(format!("could not start the device thread: {e}")),
+        self.start_device(cx);
+        // The toolkit asks for the maximize button here as well as in `draw` (host/cx.rs).
+        if !chrome::NATIVE_FRAME {
+            let w = cx.size().0;
+            cx.set_maximize_button(Some(max_button(w, cx.maximized())));
         }
     }
 
@@ -285,10 +325,20 @@ impl App for Gui {
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
-            Msg::Device(r) => {
-                self.state.apply(r);
-                cx.request_redraw_all();
+            Msg::Device(thread, r) => {
+                if self.state.apply_from(thread, r) {
+                    self.watch(cx);
+                    cx.request_redraw_all();
+                }
             }
+        }
+    }
+
+    fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == WATCHDOG && self.state.no_answer() {
+            // The HID call may never return: leave that thread behind and start afresh.
+            self.start_device(cx);
+            cx.request_redraw_all();
         }
     }
 
@@ -327,11 +377,7 @@ impl App for Gui {
                     self.pressed.is(&t),
                 );
             }
-            let mut max = caption(w, WinButton::Max);
-            if !cx.maximized() {
-                max.y += window::EDGE;
-                max.h -= window::EDGE;
-            }
+            let max = max_button(w, cx.maximized());
             cx.set_maximize_button(Some(max));
         }
 
