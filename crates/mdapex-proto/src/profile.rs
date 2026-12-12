@@ -1,8 +1,10 @@
 //! An onboard profile (schema 3, device-profile schema 8, firmware ≥ 1.19.0).
 //!
-//! A [`Profile`] *is* its 12324 bytes. Fields are read through a zero-copy view and, later, written
-//! by patching those bytes in place, so everything this code does not understand (macros, GUID,
-//! reserved bytes) survives unchanged by construction.
+//! A [`Profile`] *is* its 12324 bytes. Fields are read through a zero-copy view and written by
+//! patching those bytes in place, so everything this code does not understand (macros, GUID,
+//! reserved bytes) survives unchanged by construction. Every setter re-seals the CRC, so a
+//! `Profile` is always a valid profile. [`crate::edit`] says which bytes each change may touch and
+//! checks a changed profile against that before anything could write it.
 
 use std::fmt;
 
@@ -235,6 +237,95 @@ impl Profile {
         let mut image = vec![0xFF; IMAGE_LEN];
         image[..PROFILE_LEN].copy_from_slice(&self.bytes[..]);
         image
+    }
+}
+
+/// Why a setter refused. Nothing was changed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditError {
+    /// Names are 1..=24 printable ASCII characters (0x20..=0x7E), as GG writes them.
+    Name(String),
+    /// The key's mapping is fixed by the firmware (the six OLED menu keys).
+    FixedKey(Key),
+    /// Only analog keys have an actuation depth.
+    NotAnalog(Key),
+    /// Not a key code this tool writes (keyboard-page usages 0x04..=0xE7).
+    KeyCode(u8),
+    /// The meta layer is not editable yet: GG also updates `meta_keys_phys_hids_msk`, and how is
+    /// unconfirmed (no capture of a meta-layer change).
+    MetaLayer,
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EditError::Name(n) => write!(f, "profile name {n:?}: use 1 to 24 printable ASCII characters"),
+            EditError::FixedKey(k) => write!(f, "the mapping of {} is fixed by the firmware", k.name()),
+            EditError::NotAnalog(k) => write!(f, "{} has no adjustable actuation", k.name()),
+            EditError::KeyCode(c) => write!(f, "key code {c:02x} is not a keyboard key code (04..e7)"),
+            EditError::MetaLayer => write!(f, "editing the meta layer is not supported yet (unconfirmed by capture)"),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+impl Profile {
+    fn view_mut(&mut self) -> &mut ProfileV8 {
+        ProfileV8::mut_from_bytes(&mut self.bytes[..]).expect("size checked at compile time")
+    }
+
+    /// Recompute the CRC after a change. Every setter calls it, so a `Profile` stays valid.
+    fn seal(&mut self) {
+        let crc = self.compute_crc();
+        self.view_mut().crc.set(crc);
+    }
+
+    /// Set the profile name: 1..=24 printable ASCII characters, zero padded, as GG writes it.
+    /// Touches bytes 4..28 and the CRC.
+    pub fn set_name(&mut self, name: &str) -> Result<(), EditError> {
+        let ok = !name.is_empty() && name.len() <= 24 && name.bytes().all(|b| (0x20..=0x7E).contains(&b));
+        if !ok {
+            return Err(EditError::Name(name.into()));
+        }
+        let mut raw = [0u8; 24];
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        self.view_mut().name = raw;
+        self.seal();
+        Ok(())
+    }
+
+    /// Remap a key on the normal layer to send one keyboard-page key code (`function 0x51`,
+    /// `key_codes = [code, 0, 0, 0]`), the shape GG saved for A -> B and A -> C. Mapping a key to
+    /// its own default code restores it (GG saved A -> A the same way). Touches the key's 5-byte
+    /// entry and the CRC. The meta layer and the OLED menu keys are refused.
+    pub fn set_remap(&mut self, layer: Layer, key: Key, code: u8) -> Result<(), EditError> {
+        if layer == Layer::Meta {
+            return Err(EditError::MetaLayer);
+        }
+        if key.is_oled_key() {
+            return Err(EditError::FixedKey(key));
+        }
+        if !(0x04..=0xE7).contains(&code) {
+            return Err(EditError::KeyCode(code));
+        }
+        self.view_mut().button_mappings[key.index()] = Mapping { function: FUNCTION_KEY, key_codes: [code, 0, 0, 0] };
+        self.seal();
+        Ok(())
+    }
+
+    /// Set an analog key's main actuation depth: its `sensitivity_h` / `sensitivity_l` bytes, the
+    /// fields GG changed for A at 1.8 -> 2.0 -> 1.0 mm. Touches those two bytes and the CRC.
+    pub fn set_actuation(&mut self, key: Key, level: Level) -> Result<(), EditError> {
+        if !key.is_analog() {
+            return Err(EditError::NotAnalog(key));
+        }
+        let (h, l) = level.thresholds();
+        let d = &mut self.view_mut().device;
+        d.sensitivity_h[key.index()] = h;
+        d.sensitivity_l[key.index()] = l;
+        self.seal();
+        Ok(())
     }
 }
 

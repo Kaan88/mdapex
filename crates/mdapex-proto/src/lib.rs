@@ -7,6 +7,7 @@
 pub mod actuation;
 pub mod command;
 pub mod crc;
+pub mod edit;
 pub mod flash;
 pub mod keys;
 pub mod oled;
