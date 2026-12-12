@@ -227,7 +227,9 @@ impl Frame {
 pub fn luma_from_rgba(rgba: &[u8], width: usize, height: usize) -> Result<Vec<u8>, ImageError> {
     check_len(rgba, image_len(width, height, 4)?)?;
     Ok(rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             let grey = (299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32 + 500) / 1000;
             ((grey * p[3] as u32 + 127) / 255) as u8
