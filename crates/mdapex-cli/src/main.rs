@@ -37,12 +37,13 @@ enum Command {
     /// Read all five onboard profiles into a backup folder (slot0.bin .. slot4.bin + manifest.txt).
     Dump {
         /// Folder to write to (default: %APPDATA%\mdapex\backups\<UTC timestamp>). Must not
-        /// already contain slot files.
+        /// exist yet or be empty; nothing is ever overwritten.
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Check a backup folder made by `dump`: all five slot files present, 12500 bytes each,
-    /// and whether each parses. Reads files only; does not open the keyboard.
+    /// Check a backup folder made by `dump`: manifest present, all five slot files present,
+    /// 12500 bytes each and matching the CRC-32 in the manifest, and whether each parses.
+    /// Reads files only; does not open the keyboard.
     VerifyBackup {
         /// The backup folder.
         dir: PathBuf,
