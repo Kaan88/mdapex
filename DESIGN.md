@@ -63,9 +63,12 @@ library and must stay interchangeable.
   `RecordingTransport` (wraps another, logs every report to a file; the log is the dry-run
   output and the bug-report format).
 - `Keyboard`: open, identify, the typed operations, pacing, timeouts.
-- `backup`: the on-disk store. Exists (`mdapex_device::backup`): atomic write and read-back, never
-  overwrites or deletes, `verify_slot` re-reads a slot file before it may be relied on. `mdapex dump`
-  writes through it and `mdapex verify-backup <dir>` checks a folder. Per-keyboard subfolders are
+- `backup`: the on-disk store. Exists (`mdapex_device::backup`): new or empty leaf folder, every
+  file created with `create_new` and read back (OS-cache level), never overwrites or deletes; the
+  manifest, written last, records a CRC-32 of each whole slot file and marks the backup complete.
+  `load` requires the manifest and checks each file's length and CRC-32 against it; `verify_slot`
+  re-reads a slot file and compares it with what was recorded before it may be relied on. `mdapex
+  dump` writes through it and `mdapex verify-backup <dir>` checks a folder. Per-keyboard subfolders are
   not done yet: backups go to `%APPDATA%\mdapex\backups\<UTC timestamp>`.
 - `guard`: the write gate (section 5).
 

@@ -53,9 +53,12 @@ fn report(backup: &Backup, note: &str) -> Result<()> {
     Ok(())
 }
 
-/// `mdapex verify-backup <dir>`: every slot file present, 12500 bytes, and whether it parses.
-/// Reads files only.
+/// `mdapex verify-backup <dir>`: the manifest present, every slot file present, 12500 bytes and
+/// matching the CRC-32 the manifest recorded, and whether it parses. Reads files only.
 pub fn verify(dir: &Path) -> Result<()> {
     let backup = Backup::load(dir)?;
-    report(&backup, "the files are complete, but restoring them would not give a valid profile")
+    let info = backup.info();
+    println!("written by {}  created {}", info.tool, info.created);
+    println!("firmware {}  layout {}  region {}", info.device.firmware, info.device.layout, info.device.region);
+    report(&backup, "the files match the manifest, but restoring them would not give a valid profile")
 }
