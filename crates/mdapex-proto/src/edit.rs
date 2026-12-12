@@ -10,6 +10,7 @@
 use std::fmt;
 use std::ops::Range;
 
+use crate::flash::IMAGE_LEN;
 use crate::keys::{Key, NUM_ANALOG_SLOTS, NUM_KEYS};
 use crate::profile::{CRC_OFFSET, DeviceProfileV8, PROFILE_LEN, ParseError, Profile, ProfileV8};
 
@@ -111,13 +112,29 @@ fn field(name: &str) -> &'static Field {
 
 fn element(name: &str, index: usize) -> Range<usize> {
     let f = field(name);
+    assert!(index < f.len / f.elem, "{name}[{index}] is past the field");
     let start = f.start + index * f.elem;
     start..start + f.elem
 }
 
 impl Edit {
-    /// The byte ranges this edit may change (the CRC is always allowed on top).
+    /// Whether the edit names something a setter can change: the same rules as
+    /// [`Profile::set_remap`] and [`Profile::set_actuation`].
+    pub fn check(self) -> Result<(), PreflightError> {
+        let ok = match self {
+            Edit::Rename => true,
+            Edit::Remap(k) => !k.is_oled_key() && k.default_hid() <= 0xE7,
+            Edit::Actuation(k) => k.is_analog(),
+        };
+        if ok { Ok(()) } else { Err(PreflightError::BadEdit(self)) }
+    }
+
+    /// The byte ranges this edit may change (the CRC is always allowed on top). Empty for an edit
+    /// that fails [`Edit::check`].
     pub fn ranges(self) -> Vec<Range<usize>> {
+        if self.check().is_err() {
+            return Vec::new();
+        }
         match self {
             Edit::Rename => vec![element("name", 0)],
             Edit::Remap(k) => vec![element("button_mappings", k.index())],
@@ -171,12 +188,19 @@ pub enum PreflightError {
     Parse(ParseError),
     /// These elements changed although no requested edit owns them.
     Outside(Vec<Change>),
+    /// The edit names something no setter changes (actuation of a non-analog key, remap of a
+    /// fixed key).
+    BadEdit(Edit),
+    /// A 12500-byte slot image whose padding after the profile is not all `FF`.
+    Padding,
 }
 
 impl fmt::Display for PreflightError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PreflightError::Parse(e) => write!(f, "the new profile is not valid: {e}"),
+            PreflightError::BadEdit(e) => write!(f, "{e:?} is not an edit this tool makes"),
+            PreflightError::Padding => write!(f, "the slot image's padding after the profile is not all FF"),
             PreflightError::Outside(c) => {
                 write!(f, "the new profile changes fields that were not asked for:")?;
                 for c in c {
@@ -195,6 +219,12 @@ impl std::error::Error for PreflightError {}
 /// or be the CRC. Returns the named changes for display. No edits and no changes is valid (the
 /// identity rewrite of DESIGN M4).
 pub fn preflight(base: &Profile, new: &[u8], edits: &[Edit]) -> Result<Vec<Change>, PreflightError> {
+    for e in edits {
+        e.check()?;
+    }
+    if new.len() == IMAGE_LEN && new[PROFILE_LEN..].iter().any(|&b| b != 0xFF) {
+        return Err(PreflightError::Padding);
+    }
     let parsed = Profile::parse(new).map_err(PreflightError::Parse)?;
     let changes = diff(base.as_bytes(), parsed.as_bytes());
     let allowed: Vec<Range<usize>> = edits.iter().flat_map(|e| e.ranges()).chain([element("crc", 0)]).collect();
@@ -264,7 +294,7 @@ mod tests {
             assert_eq!(p.set_name(bad), Err(EditError::Name(bad.into())), "{bad:?}");
         }
         assert_eq!(p.as_bytes(), base().as_bytes(), "a refused edit changes nothing");
-        p.set_name("exactly twenty-four char").unwrap();
+        p.set_name("twenty-three characters").unwrap();
     }
 
     #[test]
@@ -356,6 +386,40 @@ mod tests {
         let image = b.to_image();
         assert_eq!(image.len(), IMAGE_LEN);
         assert_eq!(preflight(&b, &image, &[]).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn edits_cannot_claim_bytes_they_do_not_own() {
+        let mechanical = Key::all().find(|k| !k.is_analog()).unwrap();
+        let oled = Key::all().find(|k| k.is_oled_key()).unwrap();
+        let fn_key = Key::all().find(|k| k.default_hid() > 0xE7 && !k.is_oled_key()).unwrap();
+        for e in [Edit::Actuation(mechanical), Edit::Remap(oled), Edit::Remap(fn_key)] {
+            assert!(e.ranges().is_empty(), "{e:?}");
+            assert!(matches!(preflight(&base(), base().as_bytes(), &[e]), Err(PreflightError::BadEdit(_))), "{e:?}");
+        }
+        // The last analog key's ranges stay inside sensitivity_h / sensitivity_l.
+        for k in Key::all().filter(|k| k.is_analog()) {
+            for r in Edit::Actuation(k).ranges() {
+                assert!(r.start >= field("sensitivity_h").start && r.end <= field("sensitivity_l").start + field("sensitivity_l").len);
+            }
+        }
+        // Remap refuses Fn, like the setter.
+        assert_eq!(base().set_remap(Layer::Normal, fn_key, 0x05), Err(EditError::FixedKey(fn_key)));
+    }
+
+    #[test]
+    fn slot_image_padding_must_be_erased_flash() {
+        let mut image = base().to_image();
+        assert!(preflight(&base(), &image, &[]).is_ok());
+        image[IMAGE_LEN - 100] = 0;
+        assert!(matches!(preflight(&base(), &image, &[]), Err(PreflightError::Padding)));
+    }
+
+    #[test]
+    fn names_leave_room_for_a_terminator() {
+        let mut p = base();
+        assert!(p.set_name(&"x".repeat(23)).is_ok());
+        assert!(p.set_name(&"x".repeat(24)).is_err());
     }
 
     #[test]
