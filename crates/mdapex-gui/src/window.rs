@@ -461,9 +461,14 @@ pub fn run() -> ExitCode {
     };
     let config = Config::new("mdapex")
         .size(980.0, 640.0)
-        .min_size(720.0, 480.0)
+        // Tall enough for the Actuation page's list (68 keys in four columns of 17 rows, the
+        // most that fit side by side at the least width); lower, its last columns would fall
+        // off the right edge.
+        .min_size(720.0, 600.0)
         .app_id("mdapex-gui")
-        .dark(dark);
+        .dark(dark)
+        // PORTING rule 10: MDSHARED_BACKGROUND=1 keeps a test run's window in the background.
+        .background_from_env();
     match host::run(config, app) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
