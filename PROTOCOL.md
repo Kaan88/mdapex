@@ -123,7 +123,7 @@ Firmware `1.19.7`, one matching keyboard, all SteelSeries processes closed.
 - `1F 81` showed the correctly oriented MSB-first test pattern. It stayed visible for more than
   10 seconds until restored. The feature write produced no reply of its own, and the read-only
   `90 00` liveness check succeeded. The test used the default bit order.
-- `1F 82` returned `1F 00 82` with zero padding and restored the profile image.
+- `1F 82` returned `1F 00 82` (the next five bytes printed were zero; the rest of the report was not logged) and restored the profile image.
 - `40 01 04 FF 00 00` with zero padding lit A red. The other keys kept their onboard lighting.
   A stayed red for more than 10 seconds until cleared. The feature write produced no reply of
   its own, and the liveness check succeeded.

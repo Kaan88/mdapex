@@ -319,7 +319,7 @@ passes; nothing in a later step is attempted before.
 | **M1** | Open + identify: enumerate, select 0xFFC0, `90`, `F2`, `F5` | 3 output reports, all read-only queries GG itself sends | Prints `1.19.7`, layout id, region; reply framing as in C1; GG-running check works |
 | **M2** | Read all five slots with `83`; `apexctl backup` | 125 feature set/get pairs, read-only | Every slot passes CRC and schema checks; slot 1 equals C1's blob (and `batch2 save1` if untouched since); two consecutive backups are identical |
 | **M3** | Volatile, no flash: `B2 <active>` (reload), `34`, live actuation `38 61` layer 0 | commands GG was captured sending | Key A actuates at the new depth; `B2` restores it; a re-read of all slots is unchanged |
-| **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | RAM only, under `live --write` | Correct OLED orientation, profile image restored, one key lit and cleared, and all five slots byte-identical to the backup after OLED and after replug. *Done 2026-12-13 on firmware 1.19.7. See the [hardware result](docs/m3b-test-plan.md#result-2026-12-13).* |
+| **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | intended RAM only (all five slots shown unchanged), under `live --write` | Correct OLED orientation, profile image restored, one key lit and cleared, and all five slots byte-identical to the backup after OLED and after replug. *Done 2026-12-13 on firmware 1.19.7. See the [hardware result](docs/m3b-test-plan.md#result-2026-12-13).* |
 | **M4** | First flash write: **identity rewrite** of one slot (the bytes just read), full gate, read-back | erase + 25 chunks + `B1` | Read-back equals the backup; the other four slots unchanged; keyboard behaves the same. Then the smallest real change: rename, verify, rename back |
 | **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
 | **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged. *Status: builders for `38 61` layer 2 and `38 62/65/66/67` exist in `mdapex-proto::pending`, not sendable until verified* |
@@ -404,7 +404,7 @@ Options, cheapest first:
 3. **Threshold sweep:** binary-search every key's depth in parallel with volatile `38 61`
    writes. Gives about 0.1 mm resolution at roughly 10–20 Hz. Unknowns: does a newly set threshold
    fire for a key already held past it? The probe key events must be swallowed. Can the bus
-   take the load? RAM only, but still a write, so it needs a Fable review.
+   take the load? RAM only, but still a write, so it needs a pre-write review.
 4. **Not recommended:** hunting for hidden debug opcodes next to the flash erase/write opcodes,
    or writing custom STM32 firmware. Both carry real brick risk.
 

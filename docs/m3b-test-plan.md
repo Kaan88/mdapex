@@ -88,7 +88,7 @@ baseline dump and `verify-backup` passed.
 
 - `1F 81` matched the default MSB-first preview exactly and stayed visible for more than 10
   seconds until restored. The post-write `90` succeeded with no stray input. The operator used
-  the default packing for the entire test. `1F 82` replied `1F 00 82` with zero padding and brought
+  the default packing for the entire test. `1F 82` replied `1F 00 82` (the next five bytes printed were zero) and brought
   back the profile image. The post-OLED dump matched all five baseline slots byte-for-byte.
 - `40 01 04 FF 00 00` with zero padding lit A red for more than 10 seconds until cleared. Other
   keys kept onboard lighting. The post-write `90` succeeded with no reply from `40` or stray
