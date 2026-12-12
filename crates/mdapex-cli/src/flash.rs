@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use mdapex_device::backup::crc32;
-use mdapex_device::write::{FlashStep, PreparedFlash};
+use mdapex_device::write::{ATTEMPTS, PreparedFlash, RESTORE_ATTEMPTS};
 use mdapex_device::{Error, FlashWriter, Transport};
 use mdapex_proto::flash::{CHUNK_LEN, Slot};
 
@@ -32,7 +32,7 @@ pub enum Action {
 
 #[cfg(windows)]
 fn open(backup: &Path, created: &str, tool: &str) -> Result<FlashWriter<HidTransport>> {
-    Ok(FlashWriter::open(backup, created, tool)?)
+    Ok(FlashWriter::open(None, backup, created, tool)?)
 }
 
 #[cfg(not(windows))]
@@ -41,27 +41,22 @@ fn open(_backup: &Path, _created: &str, _tool: &str) -> Result<FlashWriter<HidTr
 }
 
 pub fn run(write: bool, action: Action) -> Result<()> {
-    match run_inner(write, action) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if let Some(Error::FlashInterrupted {
-                index,
-                step,
-                backup,
-                ..
-            }) = e.downcast_ref()
-            {
-                let command = restore_command(*index, backup);
-                let action = match step {
-                    FlashStep::Recheck(slot) if slot.index() != *index => {
-                        "Stop and investigate the other slot with read-only checks. If the target needs recovery, use"
-                    }
-                    _ => "Stop. After checking the device and backup, restore the target with",
-                };
-                return Err(format!("{e}\n{action}\n  {command}").into());
-            }
-            Err(format!("stopped before erase ({e}). No flash mutation was sent.").into())
+    run_inner(write, action).map_err(|error| failure_message(error.as_ref()).into())
+}
+
+fn failure_message(error: &(dyn std::error::Error + 'static)) -> String {
+    match error.downcast_ref() {
+        Some(Error::WriteFailedUnrestored { index, backup, .. }) => {
+            let command = restore_command(*index, backup);
+            format!(
+                "{error}\nAfter checking the device and backup, restore the target with\n  {command}"
+            )
         }
+        Some(Error::WriteFailedRestored { .. }) => error.to_string(),
+        Some(Error::FlashInterrupted { .. }) => {
+            format!("{error}\nStop and investigate the five-slot comparison with read-only checks.")
+        }
+        _ => format!("stopped before erase ({error}). No flash mutation was sent."),
     }
 }
 
@@ -107,6 +102,17 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
     {
         let mut out = io::stdout().lock();
         write_plan(&mut out, &plan)?;
+        if source.is_some() {
+            writeln!(
+                out,
+                "Explicit restore allows up to {RESTORE_ATTEMPTS} attempts from this verified source."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Identity allows up to {ATTEMPTS} write attempts, then up to {RESTORE_ATTEMPTS} automatic restores from the verified backup."
+            )?;
+        }
         if !write {
             writeln!(out, "Dry run complete. No flash mutation sent.")?;
         }
@@ -117,7 +123,13 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
         let written = plan.execute()?;
         let (a, b) = written.validation;
         // Sending and verifying have finished by the time this receipt is printed.
-        println!("Erase acknowledged. All 25 chunks sent once.");
+        for failure in &written.failures {
+            println!("{failure}");
+        }
+        println!(
+            "Erase acknowledged and all 25 chunks sent on attempt {}.",
+            written.attempts
+        );
         println!("B1 accepted the slot. Reply bytes 2 and 3 were {a:02X} {b:02X}.");
         println!(
             "Slot {index} matched all 12500 bytes. The five-slot reread verified the target and the four other slots."
@@ -220,5 +232,26 @@ mod tests {
             restore_command(3, backup),
             r"mdapex flash --write restore --slot 3 --from 'C:\Backups\Operator''s keyboard'"
         );
+    }
+
+    #[test]
+    fn only_failed_recovery_prints_the_exact_fallback_command() {
+        let backup = Path::new(r"C:\Backups\Original slot");
+        let cause = "write attempt 1: no reply to command 02";
+        let unverified = Error::WriteFailedUnrestored {
+            index: 3,
+            backup: backup.into(),
+            cause: cause.into(),
+        };
+        let restored = Error::WriteFailedRestored {
+            index: 3,
+            attempts: ATTEMPTS,
+            backup: backup.into(),
+            cause: cause.into(),
+        };
+        assert!(failure_message(&unverified).ends_with(&restore_command(3, backup)));
+        assert!(failure_message(&unverified).contains(cause));
+        assert!(failure_message(&restored).contains("backup was written back and verified"));
+        assert!(!failure_message(&restored).contains("mdapex flash --write restore"));
     }
 }

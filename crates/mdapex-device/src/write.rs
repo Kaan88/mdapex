@@ -1,20 +1,25 @@
-//! One gated profile-slot identity rewrite or explicit restore.
+//! Gated profile-slot writes with bounded retries and verified backup recovery.
 
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
 use mdapex_proto::command::{Feature, Output};
-use mdapex_proto::edit::preflight;
+use mdapex_proto::edit::{Change, Edit, preflight};
 use mdapex_proto::flash::{CHUNK_LEN, Slot, chunk_offsets};
 use mdapex_proto::flash_write::{self, ERASE_TIMEOUT_MS};
-use mdapex_proto::profile::Profile;
+use mdapex_proto::profile::{PROFILE_LEN, Profile};
 
 #[cfg(windows)]
 use crate::HidTransport;
 use crate::backup::{Backup, DeviceInfo};
 use crate::guard::ProcessProbe;
-use crate::{Error, LiveKeyboard, MockTransport, Result, Transport};
+use crate::{Error, Keyboard, LiveKeyboard, MockTransport, Result, Transport};
+
+/// Total attempts of the intended image before restoring the backup.
+pub const ATTEMPTS: usize = 3;
+/// Total attempts of a verified recovery image.
+pub const RESTORE_ATTEMPTS: usize = 2;
 
 /// The private proof required by the sealed transport's flash methods.
 ///
@@ -61,15 +66,22 @@ impl FlashPermit {
 pub struct FlashWriter<T: Transport> {
     live: LiveKeyboard<T>,
     backup: Backup,
-    used: bool,
+    active: Option<Slot>,
+    expected: [Vec<u8>; 5],
 }
 
 #[cfg(windows)]
 impl FlashWriter<HidTransport> {
     /// Take the same Windows lock and pass the same device identity checks as a live session,
     /// then back up all five slots. The lock stays held through the write and verification.
-    pub fn open(backup_dir: &Path, created: &str, tool: &str) -> Result<Self> {
-        Self::begin_any(LiveKeyboard::open()?, backup_dir, created, tool)
+    /// An active slot asserted by the caller enables its reload after a verified library edit.
+    pub fn open(
+        active: Option<Slot>,
+        backup_dir: &Path,
+        created: &str,
+        tool: &str,
+    ) -> Result<Self> {
+        Self::begin_any(LiveKeyboard::open()?, active, backup_dir, created, tool)
     }
 }
 
@@ -77,11 +89,12 @@ impl FlashWriter<MockTransport> {
     /// Take and verify a fresh snapshot of all five slots on the mock.
     pub fn begin(
         live: LiveKeyboard<MockTransport>,
+        active: Slot,
         backup_dir: &Path,
         created: &str,
         tool: &str,
     ) -> Result<Self> {
-        Self::begin_any(live, backup_dir, created, tool)
+        Self::begin_any(live, Some(active), backup_dir, created, tool)
     }
 
     /// Inspect or inject faults into the mock.
@@ -112,10 +125,16 @@ impl fmt::Display for FlashStep {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
+    /// Changed fields from the pre-flight check.
+    pub changes: Vec<Change>,
+    /// Number of attempts, including the successful one.
+    pub attempts: usize,
     /// B1 reply bytes 2 and 3, preserved without interpretation.
     pub validation: (u8, u8),
+    /// Phase and diagnostic from each unsuccessful attempt.
+    pub failures: Vec<String>,
 }
 
 /// The exact image and reports of a flash operation. Dropping a plan performs no write.
@@ -123,12 +142,14 @@ pub struct PreparedFlash<'a, T: Transport> {
     writer: &'a mut FlashWriter<T>,
     slot: Slot,
     image: Vec<u8>,
+    changes: Vec<Change>,
     source: Option<Backup>,
 }
 
 impl<T: Transport> FlashWriter<T> {
     fn begin_any(
         mut live: LiveKeyboard<T>,
+        active: Option<Slot>,
         backup_dir: &Path,
         created: &str,
         tool: &str,
@@ -149,12 +170,13 @@ impl<T: Transport> FlashWriter<T> {
         for (slot, image) in Slot::ALL.into_iter().zip(&mut images) {
             *image = kb.read_slot(slot)?;
         }
-        let backup = Backup::create(backup_dir, images, &device, created, tool)?;
+        let backup = Backup::create(backup_dir, images.clone(), &device, created, tool)?;
         backup.verify()?;
         Ok(Self {
             live,
             backup,
-            used: false,
+            active,
+            expected: images,
         })
     }
 
@@ -162,9 +184,53 @@ impl<T: Transport> FlashWriter<T> {
         &self.backup
     }
 
+    /// Access the session for reads and volatile commands. The live API keeps the HID keyboard
+    /// private and the session lock excludes any other HID writer.
+    pub fn live(&mut self) -> &mut LiveKeyboard<T> {
+        &mut self.live
+    }
+
     /// Return the live session, preserving any write stop recorded during a failure.
     pub fn into_live(self) -> LiveKeyboard<T> {
         self.live
+    }
+
+    pub fn stopped(&self) -> Option<&str> {
+        self.live.stopped()
+    }
+
+    /// Write a profile containing only the declared edits. After verification, reload the
+    /// caller-asserted active slot if it was written and clear the volatile flag.
+    pub fn write_slot(&mut self, slot: Slot, new: &Profile, edits: &[Edit]) -> Result<Written> {
+        let current = self.check_current(slot)?;
+        let base = parse_slot(slot, &current)?;
+        let changes =
+            preflight(&base, new.as_bytes(), edits).map_err(|e| Error::Preflight(e.to_string()))?;
+        let written = PreparedFlash {
+            writer: self,
+            slot,
+            image: new.to_image(),
+            changes,
+            source: None,
+        }
+        .execute_checked()?;
+
+        let follow_up = |step| {
+            move |cause| Error::WrittenFollowUpFailed {
+                index: slot.index(),
+                step,
+                cause: Box::new(cause),
+            }
+        };
+        if self.active == Some(slot) {
+            self.live
+                .load_profile(slot)
+                .map_err(follow_up("loading it (B2)"))?;
+        }
+        self.live
+            .clear_volatile()
+            .map_err(follow_up("clearing the volatile flag (34 00)"))?;
+        Ok(written)
     }
 
     pub fn prepare_identity(&mut self, slot: Slot) -> Result<PreparedFlash<'_, T>> {
@@ -185,12 +251,11 @@ impl<T: Transport> FlashWriter<T> {
     }
 
     fn prepare(&mut self, slot: Slot, source: Option<Backup>) -> Result<PreparedFlash<'_, T>> {
-        self.check_current(slot)?;
-        let intended = source.as_ref().unwrap_or(&self.backup).image(slot);
-        let base = Profile::parse(intended).map_err(|e| Error::InvalidSlot {
-            index: slot.index(),
-            reason: e.to_string(),
-        })?;
+        let current = self.check_current(slot)?;
+        let intended = source
+            .as_ref()
+            .map_or(current.as_slice(), |backup| backup.image(slot));
+        let base = parse_slot(slot, intended)?;
         let changes =
             preflight(&base, intended, &[]).map_err(|e| Error::Preflight(e.to_string()))?;
         let image = base.to_image();
@@ -203,24 +268,35 @@ impl<T: Transport> FlashWriter<T> {
             writer: self,
             slot,
             image,
+            changes,
             source,
         })
     }
 
-    fn check_current(&mut self, slot: Slot) -> Result<()> {
+    fn check_current(&mut self, slot: Slot) -> Result<Vec<u8>> {
         self.live.gate()?;
-        if self.used {
-            return Err(Error::Refused(
-                "a flash attempt already ran in this session".into(),
-            ));
-        }
-        if self.live.read_slot(slot)? != self.backup.image(slot) {
+        let current = self.live.read_slot(slot)?;
+        if current != self.expected[slot.index() as usize] {
             return Err(Error::SlotChanged {
                 index: slot.index(),
             });
         }
-        Ok(())
+        Ok(current)
     }
+}
+
+fn parse_slot(slot: Slot, image: &[u8]) -> Result<Profile> {
+    let invalid = |reason| Error::InvalidSlot {
+        index: slot.index(),
+        reason,
+    };
+    let profile = Profile::parse(image).map_err(|e| invalid(e.to_string()))?;
+    if image[PROFILE_LEN..].iter().any(|&byte| byte != 0xFF) {
+        return Err(invalid(
+            "the padding after the profile is not all FF".into(),
+        ));
+    }
+    Ok(profile)
 }
 
 impl<T: Transport> PreparedFlash<'_, T> {
@@ -240,8 +316,7 @@ impl<T: Transport> PreparedFlash<'_, T> {
         self.source.as_ref().unwrap_or(&self.writer.backup)
     }
 
-    fn authorize(&mut self) -> Result<FlashPermit> {
-        self.writer.check_current(self.slot)?;
+    fn authorize(&self) -> Result<FlashPermit> {
         self.writer.backup.verify()?;
         if let Some(source) = &self.source {
             source.verify()?;
@@ -253,106 +328,173 @@ impl<T: Transport> PreparedFlash<'_, T> {
         })
     }
 
-    /// Send one erase, 25 paced chunks and B1. Verify the target, then reread all five slots.
-    /// Any failure after erase stops the session and identifies the manual recovery backup.
-    pub fn execute(mut self) -> Result<Written> {
-        let permit = self.authorize()?;
-        self.writer.used = true;
-        let erase = self.erase_report();
-        let validate = self.validate_report();
-        let kb = self.writer.live.keyboard_mut();
-        let timeout = Duration::from_millis(ERASE_TIMEOUT_MS);
-        let reply = match kb.exchange_flash(&permit, &erase, Some(timeout)) {
-            Ok(reply) => reply,
-            Err(e)
-                if !kb.transport().last_exchange().output_attempted
-                    || matches!(
-                        e,
-                        Error::Refused(_)
-                            | Error::SteelSeriesRunning(_)
-                            | Error::ProcessCheckFailed
-                    ) =>
-            {
-                return Err(e);
-            }
-            Err(e) => return Err(self.interrupted(FlashStep::Erase, None, e)),
-        };
-        if let Err(cause) = flash_write::parse_erase(&reply) {
-            return Err(self.interrupted(FlashStep::Erase, None, cause.into()));
-        }
-        // Generate reports from the same immutable image used by the preview.
-        let sent_chunks = chunks(&self.image, self.slot).try_for_each(|(offset, report)| {
-            kb.set_flash_feature(&permit, &report)
-                .map_err(|error| (offset, error))
-        });
-        if let Err((offset, cause)) = sent_chunks {
-            return Err(self.interrupted(FlashStep::Chunk(offset), None, cause));
-        }
-        let validation = match kb.exchange_flash(&permit, &validate, None) {
-            Ok(reply) => match flash_write::parse_validate(&reply) {
-                Ok(bytes) => bytes,
-                Err(cause) => {
-                    return Err(self.interrupted(
-                        FlashStep::Validate,
-                        Some((reply[2], reply[3])),
-                        cause.into(),
-                    ));
-                }
-            },
-            Err(e) => return Err(self.interrupted(FlashStep::Validate, None, e)),
-        };
-        let index = self.slot.index();
-        let check = kb.read_slot(self.slot).and_then(|actual| {
-            if actual == self.image {
-                Ok(())
-            } else {
-                Err(Error::ReadBack { index })
-            }
-        });
-        if let Err(e) = check {
-            return Err(self.interrupted(FlashStep::ReadBack, Some(validation), e));
-        }
-        for slot in Slot::ALL {
-            let (expected, mismatch) = if slot == self.slot {
-                (self.image.as_slice(), Error::ReadBack { index })
-            } else {
-                (
-                    self.writer.backup.image(slot),
-                    Error::OtherSlotChanged {
-                        index: slot.index(),
-                    },
-                )
-            };
-            let check = kb.read_slot(slot).and_then(|actual| {
-                if actual == expected {
-                    Ok(())
-                } else {
-                    Err(mismatch)
-                }
-            });
-            if let Err(e) = check {
-                return Err(self.interrupted(FlashStep::Recheck(slot), Some(validation), e));
-            }
-        }
-        Ok(Written { validation })
+    /// Execute the displayed plan. Each attempt verifies the target and then all five slots.
+    /// A failed identity can retry, then restore the original verified backup. An explicit
+    /// restore retries only the verified source, since its current target may be damaged.
+    pub fn execute(self) -> Result<Written> {
+        self.writer.check_current(self.slot)?;
+        self.execute_checked()
     }
 
-    fn interrupted(
-        &mut self,
-        step: FlashStep,
-        validation: Option<(u8, u8)>,
-        cause: Error,
-    ) -> Error {
-        let error = Error::FlashInterrupted {
-            index: self.slot.index(),
-            step,
-            backup: self.recovery_backup().dir().to_path_buf(),
-            validation,
-            cause: Box::new(cause),
+    fn execute_checked(self) -> Result<Written> {
+        let index = self.slot.index();
+        let backup = self.recovery_backup().dir().to_path_buf();
+        let (write_limit, restore_limit) = if self.source.is_some() {
+            (RESTORE_ATTEMPTS, 0)
+        } else {
+            (ATTEMPTS, RESTORE_ATTEMPTS)
+        };
+
+        let mut failures = Vec::new();
+        for attempt in 1..=write_limit + restore_limit {
+            let restoring = attempt > write_limit;
+            let image = if restoring {
+                self.writer.backup.image(self.slot)
+            } else {
+                &self.image
+            };
+            let result = self
+                .authorize()
+                .map_err(Fail::BeforeErase)
+                .and_then(|permit| {
+                    write_image(
+                        self.writer.live.keyboard_mut(),
+                        &permit,
+                        image,
+                        &self.writer.expected,
+                        &backup,
+                    )
+                });
+            let label = if restoring {
+                format!("automatic restore attempt {}", attempt - write_limit)
+            } else if self.source.is_some() {
+                format!("explicit restore attempt {attempt}")
+            } else {
+                format!("write attempt {attempt}")
+            };
+            match result {
+                Ok(validation) => {
+                    self.writer.expected[index as usize] = image.to_vec();
+                    if restoring {
+                        let (a, b) = validation;
+                        failures.push(format!("{label} verified with B1 bytes {a:02X} {b:02X}"));
+                        let error = Error::WriteFailedRestored {
+                            index,
+                            attempts: write_limit,
+                            backup,
+                            cause: failures.join("\n"),
+                        };
+                        self.writer.live.stop(error.to_string());
+                        return Err(error);
+                    }
+                    return Ok(Written {
+                        changes: self.changes,
+                        attempts: attempt,
+                        validation,
+                        failures,
+                    });
+                }
+                Err(Fail::BeforeErase(error)) if failures.is_empty() => return Err(error),
+                Err(Fail::OtherSlot(error)) => {
+                    self.writer.live.stop(error.to_string());
+                    return Err(error);
+                }
+                Err(Fail::BeforeErase(error) | Fail::AfterErase(error)) => {
+                    failures.push(format!("{label}: {error}"));
+                }
+            }
+        }
+        let error = Error::WriteFailedUnrestored {
+            index,
+            backup,
+            cause: failures.join("\n"),
         };
         self.writer.live.stop(error.to_string());
-        error
+        Err(error)
     }
+}
+
+enum Fail {
+    BeforeErase(Error),
+    AfterErase(Error),
+    OtherSlot(Error),
+}
+
+/// One attempt, shared by edits, identity and both forms of restore.
+fn write_image<T: Transport>(
+    kb: &mut Keyboard<T>,
+    permit: &FlashPermit,
+    image: &[u8],
+    expected_slots: &[Vec<u8>; 5],
+    backup: &Path,
+) -> std::result::Result<(u8, u8), Fail> {
+    let slot = permit.slot;
+    let index = slot.index();
+    let interrupted = |step, validation, cause| Error::FlashInterrupted {
+        index,
+        step,
+        backup: backup.to_path_buf(),
+        validation,
+        cause: Box::new(cause),
+    };
+    let after_erase =
+        |step, validation, cause| Fail::AfterErase(interrupted(step, validation, cause));
+    let timeout = Duration::from_millis(ERASE_TIMEOUT_MS);
+    let reply = match kb.exchange_flash(permit, &flash_write::erase(slot), Some(timeout)) {
+        Ok(reply) => reply,
+        Err(e)
+            if !kb.transport().last_exchange().output_attempted
+                || matches!(
+                    e,
+                    Error::Refused(_) | Error::SteelSeriesRunning(_) | Error::ProcessCheckFailed
+                ) =>
+        {
+            return Err(Fail::BeforeErase(e));
+        }
+        Err(e) => return Err(after_erase(FlashStep::Erase, None, e)),
+    };
+    flash_write::parse_erase(&reply)
+        .map_err(|cause| after_erase(FlashStep::Erase, None, cause.into()))?;
+    for (offset, report) in chunks(image, slot) {
+        kb.set_flash_feature(permit, &report)
+            .map_err(|cause| after_erase(FlashStep::Chunk(offset), None, cause))?;
+    }
+    let reply = kb
+        .exchange_flash(permit, &flash_write::validate_profile(slot), None)
+        .map_err(|cause| after_erase(FlashStep::Validate, None, cause))?;
+    let validation = flash_write::parse_validate(&reply).map_err(|cause| {
+        after_erase(
+            FlashStep::Validate,
+            Some((reply[2], reply[3])),
+            cause.into(),
+        )
+    })?;
+    let check = |kb: &mut Keyboard<T>, checked: Slot, expected: &[u8], mismatch| {
+        if kb.read_slot(checked)? == expected {
+            Ok(())
+        } else {
+            Err(mismatch)
+        }
+    };
+    check(kb, slot, image, Error::ReadBack { index })
+        .map_err(|cause| after_erase(FlashStep::ReadBack, Some(validation), cause))?;
+    for checked in Slot::ALL {
+        let step = FlashStep::Recheck(checked);
+        if checked == slot {
+            check(kb, slot, image, Error::ReadBack { index })
+                .map_err(|cause| after_erase(step, Some(validation), cause))?;
+        } else {
+            let index = checked.index();
+            check(
+                kb,
+                checked,
+                &expected_slots[index as usize],
+                Error::OtherSlotChanged { index },
+            )
+            .map_err(|cause| Fail::OtherSlot(interrupted(step, Some(validation), cause)))?;
+        }
+    }
+    Ok(validation)
 }
 
 fn chunks(image: &[u8], slot: Slot) -> impl Iterator<Item = (u32, Feature)> + '_ {
@@ -378,7 +520,7 @@ pub(crate) fn with_test_flash_permit(slot: Slot, test: impl FnOnce(&FlashPermit)
     let dir = std::env::temp_dir().join(format!("mdapex-permit-{}-{id}", std::process::id()));
     let keyboard = Keyboard::new(MockTransport::valid_profiles(), Pacing::NONE);
     let live = LiveKeyboard::with_mock(keyboard, || Some(Vec::new())).unwrap();
-    let mut writer = FlashWriter::begin(live, &dir, "test", "mdapex test").unwrap();
+    let mut writer = FlashWriter::begin(live, slot, &dir, "test", "mdapex test").unwrap();
     let permit = writer.prepare_identity(slot).unwrap().authorize().unwrap();
     test(&permit);
     std::fs::remove_dir_all(dir).unwrap();

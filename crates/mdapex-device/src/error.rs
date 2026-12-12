@@ -78,7 +78,7 @@ pub enum Error {
     SlotChanged { index: u8 },
     /// A written slot did not read back as written.
     ReadBack { index: u8 },
-    /// Another slot differed from its pre-write snapshot during the five-slot check.
+    /// Another slot differed from its expected image during the five-slot check.
     OtherSlotChanged { index: u8 },
     /// A flash operation failed at or after the erase may have reached the keyboard.
     FlashInterrupted {
@@ -86,6 +86,25 @@ pub enum Error {
         step: FlashStep,
         backup: std::path::PathBuf,
         validation: Option<(u8, u8)>,
+        cause: Box<Error>,
+    },
+    /// The intended write failed and the session backup was automatically restored.
+    WriteFailedRestored {
+        index: u8,
+        attempts: usize,
+        backup: std::path::PathBuf,
+        cause: String,
+    },
+    /// All available attempts failed and the target may be incomplete.
+    WriteFailedUnrestored {
+        index: u8,
+        backup: std::path::PathBuf,
+        cause: String,
+    },
+    /// Volatile follow-up failed after the flash image was verified.
+    WrittenFollowUpFailed {
+        index: u8,
+        step: &'static str,
         cause: Box<Error>,
     },
     /// An earlier write failed in this session; the writer refuses everything since.
@@ -166,7 +185,7 @@ impl fmt::Display for Error {
             ),
             Error::ReadBack { index } => write!(f, "slot {index} did not read back as written"),
             Error::OtherSlotChanged { index } => {
-                write!(f, "slot {index} differs from its pre-write backup")
+                write!(f, "slot {index} differs from its expected pre-write image")
             }
             Error::FlashInterrupted {
                 index,
@@ -175,10 +194,7 @@ impl fmt::Display for Error {
                 validation,
                 cause,
             } => {
-                write!(
-                    f,
-                    "slot {index} flash operation stopped at {step} ({cause}). "
-                )?;
+                write!(f, "slot {index} flash attempt failed at {step} ({cause}). ")?;
                 match step {
                     FlashStep::Erase => write!(
                         f,
@@ -196,6 +212,29 @@ impl fmt::Display for Error {
                 }
                 write!(f, "Recovery backup is in {}.", backup.display())
             }
+            Error::WriteFailedRestored {
+                index,
+                attempts,
+                backup,
+                cause,
+            } => write!(
+                f,
+                "Slot {index} write failed after {attempts} attempts. The backup was written back and verified. This session is read-only. Backup in {}.\n{cause}",
+                backup.display()
+            ),
+            Error::WriteFailedUnrestored {
+                index,
+                backup,
+                cause,
+            } => write!(
+                f,
+                "Slot {index} could not be restored. It may be empty or damaged. This session is read-only. Recovery backup in {}.\n{cause}",
+                backup.display()
+            ),
+            Error::WrittenFollowUpFailed { index, step, cause } => write!(
+                f,
+                "Slot {index} was written and verified. The follow-up for {step} failed ({cause})."
+            ),
             Error::WriterStopped(why) => write!(
                 f,
                 "refusing: an earlier write failed in this session ({why})"

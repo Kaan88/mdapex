@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn flash_checks_refuse_the_firmware_file_and_junk() {
+    fn mock_checks_refuse_the_firmware_file_and_junk() {
         for bad in [
             "020102", "020180ff", "020185", "0201", "b105", "b101ff", "75", "030181",
         ] {
