@@ -110,6 +110,7 @@ u32 crc        // stm32-crc over everything above
 ## OLED
 128×40 pixels, 1 bit per pixel = 640 bytes. The image stored in a profile (blob 2010..2650) is **row-major, 16 bytes per row, MSB = leftmost pixel, 1 = lit** ✅ (slot 0x81 renders to a clean logo and the word "zoo"). Whether `1F 81` uses the same packing is 📄.
 GIFs are sent as frames at up to 10 FPS.
+Code: `mdapex-proto::oled` packs and unpacks this format (`Frame`), and converts grey or RGBA images to it (fit to 128×40, threshold or Floyd–Steinberg dither). The `1F 81`, `1F 82` and `38 83` builders are in `mdapex-proto::pending`: the transport refuses them until a hardware check. Still unverified: `1F 81`'s bit order (it sends the stored-image packing as is), how long a direct image stays up, and whether `38 83` writes flash.
 
 ## Volatile commands on hardware (M3, `mdapex live`, 2026-12-06) ✅
 GG fully quit. Each step was followed by a dump of all five slots, and every dump was

@@ -10,6 +10,7 @@ pub mod crc;
 pub mod flash;
 pub mod keys;
 pub mod oled;
+pub mod pending;
 pub mod profile;
 
 /// USB vendor id of SteelSeries.
