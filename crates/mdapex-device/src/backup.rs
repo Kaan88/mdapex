@@ -11,13 +11,13 @@
 //! - nothing here deletes files, except a file this module itself just created when writing it
 //!   failed part way;
 //! - a loaded backup checks every image's length and CRC-32 against the manifest, and
-//!   [`Backup::verify_slot`] re-reads a slot file from disk and compares it with what was recorded
-//!   when the backup was made. The flash-write path refuses a slot whose backup does not verify.
+//!   [`Backup::verify`] re-reads the manifest and all five slot files and compares them with
+//!   what the session backed up or loaded. Flash writes require the whole backup to verify.
 //!
 //! The read-back after writing goes through the OS file cache: the file is `sync_all`ed before it
 //! is read back, but the read itself may be served from cache, and the directory entry is not
 //! fsynced (Windows has no way to fsync a directory). It catches a wrong write, not a disk that
-//! loses data after the fact; [`Backup::verify_slot`] right before an erase is the later check.
+//! loses data after the fact; [`Backup::verify`] right before an erase is the later check.
 //!
 //! Manifest format (UTF-8 text, one item per line, fields separated by spaces):
 //! ```text
@@ -486,10 +486,24 @@ impl Backup {
         self.dir.join(slot_file_name(slot))
     }
 
+    /// Re-read the manifest and all five slot files, check their CRCs, and require the same
+    /// metadata and bytes as the backup this session recorded or loaded.
+    pub fn verify(&self) -> Result<(), BackupError> {
+        let on_disk = Self::load(&self.dir)?;
+        if self.info != on_disk.info || self.crcs != on_disk.crcs {
+            return Err(BackupError::Mismatch(self.dir.join(MANIFEST)));
+        }
+        for slot in Slot::ALL {
+            if self.image(slot) != on_disk.image(slot) {
+                return Err(BackupError::Mismatch(self.slot_path(slot)));
+            }
+        }
+        Ok(())
+    }
+
     /// Read the slot's file again and require it to match what was recorded when the backup was
     /// made: its CRC-32 from the manifest and the image in memory (which itself was checked
-    /// against the manifest by [`Backup::load`], or written by [`Backup::create`]). The write path
-    /// calls this right before it erases that slot.
+    /// against the manifest by [`Backup::load`], or written by [`Backup::create`]).
     pub fn verify_slot(&self, slot: Slot) -> Result<(), BackupError> {
         let path = self.slot_path(slot);
         let on_disk = fs::read(&path).map_err(io(&path))?;

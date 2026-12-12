@@ -10,8 +10,8 @@
 //! request, stray replies to other commands after it, an error status, a missing reply.
 //!
 //! The mock also models the profile-slot flash write (`02` erase, `03` chunk, `B1` validate),
-//! which the HID transport refuses: those reports pass [`mdapex_proto::flash_write`]'s mock-only
-//! checks here, and [`WriteFault`]s inject failures into them. The model is an assumption where
+//! through the same separate allow-list as checked HID. [`WriteFault`]s inject failures into
+//! that path. The model is an assumption where
 //! the hardware was not observed: an erased slot reads as `0xFF`, and `B1` answers a non-zero
 //! status for a slot that does not parse.
 
@@ -21,13 +21,14 @@ use std::time::Duration;
 
 use mdapex_proto::command::{self, FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 use mdapex_proto::flash::{CHUNK_LEN, IMAGE_LEN, Slot};
-use mdapex_proto::flash_write;
 use mdapex_proto::profile::Profile;
 
 use crate::guard::{self, ProcessProbe};
 use crate::transport::{
-    ExchangeOptions, ExchangeStats, RawIo, Transport, exchange_raw, input_payload,
+    ExchangeOptions, ExchangeStats, RawIo, Transport, exchange_raw, exchange_raw_with,
+    input_payload,
 };
+use crate::write::FlashPermit;
 use crate::{Error, Result};
 
 /// Every report the mock received, in order.
@@ -58,6 +59,8 @@ pub enum WriteFault {
     ValidateStatus(u8),
     /// The `n`th chunk is refused before it is sent (as an allow-list would), after the erase.
     RefuseChunk(usize),
+    /// An unrelated slot changes just before B1 answers.
+    ChangeOtherSlot(Slot),
 }
 
 pub struct MockTransport {
@@ -134,6 +137,9 @@ impl MockTransport {
                 }
                 let slot = Slot::from_index(request[1]).expect("validated");
                 let blind = matches!(self.fault, WriteFault::CorruptChunkUnnoticed(_));
+                if let WriteFault::ChangeOtherSlot(other) = self.fault {
+                    self.slots[other.index() as usize][0] ^= 1;
+                }
                 match Profile::parse(self.slot(slot)) {
                     Err(_) if !blind => Some(reply(&[0xB1, 0x01])),
                     _ => Some(reply(&[0xB1, 0, 1, 1])),
@@ -242,10 +248,6 @@ impl MockTransport {
     }
 
     fn answer(&mut self, request: &Output) -> Result<Option<Output>> {
-        if command::validate_output(request).is_err() {
-            flash_write::validate_output(request).map_err(Error::Refused)?;
-            return Ok(self.answer_write(request));
-        }
         let status = match self.fail_command {
             Some((c, s)) if c == request[0] => {
                 self.fail_command = None;
@@ -293,18 +295,29 @@ impl MockTransport {
 
 struct Io<'a>(&'a mut MockTransport, Option<ProcessProbe>);
 
-impl RawIo for Io<'_> {
-    fn write_output(&mut self, request: &Output) -> Result<()> {
+impl Io<'_> {
+    fn send(&mut self, request: &Output, flash: bool) -> Result<()> {
         if let Some(probe) = self.1 {
             guard::require_no_steelseries(probe)?;
         }
         self.0.sent.push(Sent::Output(*request));
-        let answer = self.0.answer(request)?;
+        let answer = if flash {
+            self.0.answer_write(request)
+        } else {
+            self.0.answer(request)?
+        };
         let strays = std::mem::take(&mut self.0.strays_after_next);
         self.0.input.extend(strays);
         self.0.input.extend(answer);
         self.0.input.extend(self.0.trailing_after_next.drain(..));
         Ok(())
+    }
+}
+
+impl RawIo for Io<'_> {
+    fn write_output(&mut self, request: &Output) -> Result<()> {
+        command::validate_output(request).map_err(Error::Refused)?;
+        self.send(request, false)
     }
 
     fn read_input(&mut self, buf: &mut [u8; OUTPUT_LEN + 1], _timeout_ms: i32) -> Result<usize> {
@@ -322,16 +335,62 @@ impl RawIo for Io<'_> {
     }
 }
 
-impl crate::transport::sealed::Sealed for MockTransport {}
+impl crate::transport::sealed::Sealed for MockTransport {
+    fn exchange_flash(
+        &mut self,
+        permit: &FlashPermit,
+        request: &Output,
+        timeout: Option<Duration>,
+    ) -> Result<Output> {
+        self.stats = ExchangeStats::default();
+        permit.validate_output(request)?;
+        if request[0] == 0x02 {
+            self.erase_timeout = timeout;
+        }
+        let mut stats = ExchangeStats::default();
+        // Cap the timeout for dropped replies so mock tests stay fast.
+        let result = exchange_raw_with(
+            &mut Io(self, Some(permit.mock_probe())),
+            request,
+            Duration::from_millis(20),
+            false,
+            &mut stats,
+            |io, request| io.send(request, true),
+        );
+        self.stats = stats;
+        result
+    }
+
+    fn set_flash_feature(&mut self, permit: &FlashPermit, report: &Feature) -> Result<()> {
+        self.stats = ExchangeStats::default();
+        permit.validate_feature(report)?;
+        guard::require_no_steelseries(permit.mock_probe())?;
+        let n = self.chunks_seen;
+        if self.fault == WriteFault::RefuseChunk(n) {
+            return Err(Error::Refused(format!("mock: chunk {n} refused")));
+        }
+        self.sent.push(Sent::SetFeature(Box::new(*report)));
+        self.chunks_seen += 1;
+        if self.fault == WriteFault::FailChunk(n) {
+            return Err(Error::Hid(format!("mock: chunk {n} failed")));
+        }
+        let offset = u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
+        let slot = Self::slot_of_file(report[2]);
+        let dst = &mut self.slots[slot.index() as usize][offset..offset + CHUNK_LEN];
+        dst.copy_from_slice(&report[9..9 + CHUNK_LEN]);
+        if self.fault == WriteFault::CorruptChunk(n)
+            || self.fault == WriteFault::CorruptChunkUnnoticed(n)
+        {
+            dst[17] ^= 0x40;
+        }
+        Ok(())
+    }
+}
 
 impl Transport for MockTransport {
-    /// The mock answers at once, so the timeout only bounds a dropped reply. An erase's timeout
-    /// is recorded in [`MockTransport::erase_timeout`].
+    /// The mock answers at once, so the timeout only bounds a dropped reply.
     fn exchange_checked(&mut self, request: &Output, options: ExchangeOptions) -> Result<Output> {
         let timeout = options.timeout.unwrap_or(Duration::from_millis(20));
-        if request[0] == 0x02 {
-            self.erase_timeout = Some(timeout);
-        }
         let mut stats = ExchangeStats::default();
         // A dropped reply costs the real timeout on hardware; cap it so tests stay fast.
         let r = exchange_raw(
@@ -353,31 +412,11 @@ impl Transport for MockTransport {
 
     fn set_feature_checked(&mut self, report: &Feature, probe: Option<ProcessProbe>) -> Result<()> {
         self.stats = ExchangeStats::default();
+        command::validate_feature(report).map_err(Error::Refused)?;
         if let Some(probe) = probe {
             guard::require_no_steelseries(probe)?;
         }
         self.sent.push(Sent::SetFeature(Box::new(*report)));
-        if command::validate_feature(report).is_err() {
-            flash_write::validate_feature(report).map_err(Error::Refused)?;
-            let n = self.chunks_seen;
-            self.chunks_seen += 1;
-            if self.fault == WriteFault::RefuseChunk(n) {
-                return Err(Error::Refused(format!("mock: chunk {n} refused")));
-            }
-            if self.fault == WriteFault::FailChunk(n) {
-                return Err(Error::Hid(format!("mock: chunk {n} failed")));
-            }
-            let offset = u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
-            let slot = Self::slot_of_file(report[2]);
-            let dst = &mut self.slots[slot.index() as usize][offset..offset + CHUNK_LEN];
-            dst.copy_from_slice(&report[9..9 + CHUNK_LEN]);
-            if self.fault == WriteFault::CorruptChunk(n)
-                || self.fault == WriteFault::CorruptChunkUnnoticed(n)
-            {
-                dst[17] ^= 0x40;
-            }
-            return Ok(());
-        }
         match report[0] {
             0x38 => self.live_actuation = Some(Box::new(*report)),
             0x1F | 0x40 => self.input.extend(self.input_after_live_feature.drain(..)),

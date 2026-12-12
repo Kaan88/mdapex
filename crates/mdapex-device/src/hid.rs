@@ -9,11 +9,11 @@ use mdapex_proto::{CONFIG_INTERFACE, CONFIG_USAGE, CONFIG_USAGE_PAGE, PID, PID_B
 use crate::checked_hid::{CheckedHid, HidSink};
 use crate::guard;
 use crate::transport::{ExchangeOptions, ExchangeStats, Transport, exchange_raw, feature_payload};
+use crate::write::FlashPermit;
 use crate::write_lock::WriteLock;
 use crate::{Error, Result};
 
-/// Reply timeout for the read-only commands (GG's HIDCONFIG uses 10 ms). The erase would need
-/// [`Transport::exchange_slow`] with 5 s, but the allow-list here refuses it.
+/// Reply timeout for ordinary output commands. Flash erase has its own longer timeout.
 pub const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The keyboard's configuration interface (usage page 0xFFC0, usage 1, USB interface 1).
@@ -115,7 +115,26 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-impl crate::transport::sealed::Sealed for HidTransport {}
+impl crate::transport::sealed::Sealed for HidTransport {
+    fn exchange_flash(
+        &mut self,
+        permit: &FlashPermit,
+        request: &Output,
+        timeout: Option<Duration>,
+    ) -> Result<Output> {
+        self.io.exchange_flash(
+            permit,
+            request,
+            timeout.unwrap_or(REPLY_TIMEOUT),
+            &mut self.last,
+        )
+    }
+
+    fn set_flash_feature(&mut self, permit: &FlashPermit, report: &Feature) -> Result<()> {
+        self.last = ExchangeStats::default();
+        self.io.set_flash_feature(permit, report)
+    }
+}
 
 impl Transport for HidTransport {
     fn exchange_checked(&mut self, request: &Output, options: ExchangeOptions) -> Result<Output> {

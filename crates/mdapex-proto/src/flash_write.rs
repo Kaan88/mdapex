@@ -2,12 +2,9 @@
 //! Captured from GG saving slot 1 (✅): `02 01 81` → 25 × `03 01 81 f401 <offset> <500 bytes>` →
 //! `B1 01`, replies `02 00` and `B1 00 01 01`.
 //!
-//! **Not sendable to the keyboard.** These reports are deliberately absent from the HID
-//! transport's allow-list: [`crate::command::validate_output`] and
-//! [`crate::command::validate_feature`] refuse every one of them (a test holds this), so the real
-//! transport cannot send them. Only the mock transport accepts them, through [`validate_output`]
-//! and [`validate_feature`] here, to test the write path, its checks and its recovery (DESIGN
-//! M0.5). Moving them onto the HID allow-list is DESIGN M4, on the user's machine, after review.
+//! The generic [`crate::command::validate_output`] and [`crate::command::validate_feature`]
+//! validators refuse these reports. The device crate uses this module's separate allow-list
+//! at the flash send boundary, behind its write permit.
 //!
 //! As everywhere in this crate, the file id comes from [`Slot`], so only profile slots
 //! (`0x80..=0x84`) can be named; the firmware image (`01 02`) cannot.
@@ -42,7 +39,7 @@ pub fn erase(slot: Slot) -> Output {
 /// returns `None`.
 pub fn write_chunk(slot: Slot, offset: u32, data: &[u8]) -> Option<Feature> {
     let off = offset as usize;
-    if data.len() != CHUNK_LEN || !off.is_multiple_of(CHUNK_LEN) || off + CHUNK_LEN > IMAGE_LEN {
+    if data.len() != CHUNK_LEN || !off.is_multiple_of(CHUNK_LEN) || off > IMAGE_LEN - CHUNK_LEN {
         return None;
     }
     let mut r = [0u8; FEATURE_LEN];
@@ -89,8 +86,7 @@ pub fn parse_validate(reply: &Output) -> Result<(u8, u8), ReplyError> {
 }
 
 /// The shape check for the output reports of this module (`02 01 <80..=84>`, `B1 <0..=4>`, zero
-/// padded). **For the mock transport only**; the HID transport uses
-/// [`crate::command::validate_output`], which refuses these.
+/// padded). Separate from [`crate::command::validate_output`].
 pub fn validate_output(r: &Output) -> Result<(), String> {
     let (ok, end) = match r[0] {
         CMD_ERASE => (
@@ -109,7 +105,7 @@ pub fn validate_output(r: &Output) -> Result<(), String> {
     Ok(())
 }
 
-/// The shape check for [`write_chunk`] reports. **For the mock transport only.**
+/// The flash feature allow-list, separate from [`crate::command::validate_feature`].
 pub fn validate_feature(r: &Feature) -> Result<(), String> {
     let size = u16::from_le_bytes([r[3], r[4]]) as usize;
     let offset = u32::from_le_bytes([r[5], r[6], r[7], r[8]]) as usize;
@@ -118,7 +114,7 @@ pub fn validate_feature(r: &Feature) -> Result<(), String> {
         && Slot::ALL.iter().any(|s| s.file_id() == r[2])
         && size == CHUNK_LEN
         && offset.is_multiple_of(CHUNK_LEN)
-        && offset + CHUNK_LEN <= IMAGE_LEN
+        && offset <= IMAGE_LEN - CHUNK_LEN
         && r[9 + CHUNK_LEN..].iter().all(|&b| b == 0);
     if !ok {
         return Err(format!(
@@ -169,7 +165,7 @@ mod tests {
         }
     }
 
-    /// The safety property of this module: the HID transport's validators refuse every report it
+    /// The generic validators refuse every report this module
     /// can build, for every slot and chunk.
     #[test]
     fn the_hid_allow_list_refuses_all_of_them() {
@@ -180,7 +176,6 @@ mod tests {
             for off in chunk_offsets() {
                 assert!(command::validate_feature(&write_chunk(s, off, &data).unwrap()).is_err());
             }
-            // ... while the mock-only check accepts them.
             validate_output(&erase(s)).unwrap();
             validate_output(&validate_profile(s)).unwrap();
         }
@@ -190,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_checks_refuse_the_firmware_file_and_junk() {
+    fn flash_checks_refuse_the_firmware_file_and_junk() {
         for bad in [
             "020102", "020180ff", "020185", "0201", "b105", "b101ff", "75", "030181",
         ] {

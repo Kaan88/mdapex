@@ -7,7 +7,7 @@ use mdapex_proto::flash::Slot;
 
 use crate::Result;
 
-fn default_dir() -> Result<PathBuf> {
+pub(crate) fn default_dir() -> Result<PathBuf> {
     // An empty APPDATA would silently turn this into a path relative to the current folder.
     let base = std::env::var_os("APPDATA")
         .filter(|v| !v.is_empty())

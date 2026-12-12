@@ -307,13 +307,13 @@ fn direct_oled_and_rgb_send_exact_reports() {
 #[test]
 fn display_output_errors_are_reported_as_maybe_sent() {
     let mut k = live(MockTransport::synthetic());
-    k.reader().transport_mut().fail_command = Some((0x1F, 2));
+    k.mock_mut().fail_command = Some((0x1F, 2));
     assert!(matches!(
         k.restore_oled(),
         Err(Error::MaybeSent { cause, .. })
             if matches!(*cause, Error::Reply(ReplyError::Status { command: 0x1F, status: 2 }))
     ));
-    k.reader().transport_mut().drop_next_reply = true;
+    k.mock_mut().drop_next_reply = true;
     let err = k.clear_rgb().unwrap_err();
     assert!(
         matches!(&err, Error::MaybeSent { cause, .. } if matches!(**cause, Error::Timeout { command: 0x41 }))
@@ -326,7 +326,7 @@ fn display_output_errors_are_reported_as_maybe_sent() {
 #[test]
 fn rgb_clear_reports_nonzero_device_status() {
     let mut k = live(MockTransport::synthetic());
-    k.reader().transport_mut().fail_command = Some((0x41, 3));
+    k.mock_mut().fail_command = Some((0x41, 3));
     assert!(matches!(
         k.clear_rgb(),
         Err(Error::Reply(ReplyError::Status {
@@ -340,11 +340,11 @@ fn rgb_clear_reports_nonzero_device_status() {
 fn oled_restore_waits_for_82_and_surfaces_same_opcode_status_errors() {
     let mut k = live(MockTransport::synthetic());
     let stray = reply(&[0x1F, 0, 0x81, 0xD7]);
-    k.reader().transport_mut().strays_after_next = vec![stray];
+    k.mock_mut().strays_after_next = vec![stray];
     assert_eq!(k.restore_oled().unwrap(), reply(&[0x1F, 0, 0x82]));
     assert_eq!(k.last_exchange().strays, [stray]);
 
-    k.reader().transport_mut().strays_after_next = vec![reply(&[0x1F, 2])];
+    k.mock_mut().strays_after_next = vec![reply(&[0x1F, 2])];
     assert!(
         matches!(k.restore_oled(), Err(Error::MaybeSent { cause, .. })
         if matches!(*cause, Error::Reply(ReplyError::Status { command: 0x1F, status: 2 })))
@@ -360,7 +360,7 @@ fn display_writes_keep_full_input_before_during_and_after_the_reply() {
         let during = reply(&[0xF2, 0, 0x10]);
         let mut after = reply(&[opcode, 0, 0x82]);
         after[63] = 0x98;
-        let t = k.reader().transport_mut();
+        let t = k.mock_mut();
         t.report_id_in_reads = opcode == 0x41;
         t.strays_after_next = vec![during];
         t.trailing_after_next = vec![after];
@@ -406,7 +406,7 @@ fn display_writes_keep_full_input_before_during_and_after_the_reply() {
 fn failed_display_liveness_retains_input_and_calls_for_read_only_recovery() {
     let mut k = live(MockTransport::synthetic());
     let reply_to_feature = reply(&[0x1F, 0, 0x81]);
-    let t = k.reader().transport_mut();
+    let t = k.mock_mut();
     t.input_after_live_feature = vec![reply_to_feature];
     t.drop_next_reply = true;
     let err = k.set_live_oled(&Frame::blank()).unwrap_err();
@@ -483,7 +483,7 @@ fn load_reply_error_status_is_reported() {
         Err(Error::MaybeSent { .. })
     ));
     assert_eq!(
-        k.reader().transport().active,
+        k.mock_mut().active,
         1,
         "a failed load changes nothing in the model"
     );
@@ -492,7 +492,7 @@ fn load_reply_error_status_is_reported() {
 #[test]
 fn dropped_load_reply_is_maybe_sent() {
     let mut k = live(MockTransport::valid_profiles());
-    k.reader().transport_mut().drop_next_reply = true; // the B2's reply never comes
+    k.mock_mut().drop_next_reply = true; // the B2's reply never comes
     let e = k.load_profile(Slot::Slot1).unwrap_err();
     assert!(
         matches!(e, Error::MaybeSent { ref cause, .. } if matches!(**cause, Error::Timeout { command: 0xB2 })),
@@ -513,12 +513,12 @@ fn live_actuation_without_reply_is_followed_by_a_firmware_query() {
 #[test]
 fn live_actuation_then_reload_drops_the_live_change() {
     let mut k = live(MockTransport::valid_profiles());
-    let base = Profile::parse(&k.reader().read_slot(Slot::Slot1).unwrap()).unwrap();
+    let base = Profile::parse(&k.read_slot(Slot::Slot1).unwrap()).unwrap();
     let mut table = ActuationTable::from_profile(&base).unwrap();
     let a = Key::from_name("A").unwrap();
     assert!(table.set(a, Level::new(20).unwrap()));
     k.set_live_actuation(&table).unwrap();
-    let report = k.reader().transport().live_actuation.clone().unwrap();
+    let report = k.mock_mut().live_actuation.clone().unwrap();
     assert_eq!(
         &report[..10],
         &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52, 0x05, 47, 42]
@@ -544,12 +544,12 @@ fn fixture_profiles_give_the_captured_live_report() {
         return;
     };
     let mut k = live(t);
-    let base = Profile::parse(&k.reader().read_slot(Slot::Slot1).unwrap()).unwrap();
+    let base = Profile::parse(&k.read_slot(Slot::Slot1).unwrap()).unwrap();
     let mut table = ActuationTable::from_profile(&base).unwrap();
     table.set(Key::from_name("A").unwrap(), Level::new(20).unwrap());
     k.set_live_actuation(&table).unwrap();
     assert_eq!(
-        &k.reader().transport().live_actuation.as_ref().unwrap()[..7],
+        &k.mock_mut().live_actuation.as_ref().unwrap()[..7],
         &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52]
     );
 }

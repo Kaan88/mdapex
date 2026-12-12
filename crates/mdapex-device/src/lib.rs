@@ -1,7 +1,7 @@
 //! Device access for the Apex Pro TKL (2022): a HID transport, a read-only keyboard session, a
 //! volatile (RAM-only) session behind a write gate, and a mock transport for tests.
 //!
-//! The only reports this crate can send are the ones built by [`mdapex_proto::command`]:
+//! The generic HID path accepts reports from [`mdapex_proto::command`]:
 //! - [`Keyboard`] (read-only): firmware version (`90`), layout (`F2`), region (`F5`) and the
 //!   profile-slot flash read (`83`);
 //! - [`LiveKeyboard`] (gated: no SteelSeries process running, known firmware): additionally load
@@ -9,9 +9,8 @@
 //!
 //! [`backup`] is the on-disk store of slot images (files only, no keyboard).
 //!
-//! [`FlashWriter`] is the gated slot write (erase, chunks, validate, read-back, recovery). It runs
-//! on the mock only: it has no constructor for the HID transport, whose allow-list refuses the
-//! write reports. Nothing here can erase or write the keyboard's flash.
+//! [`FlashWriter`] performs the gated identity rewrite or explicit restore of a profile slot.
+//! Its flash permit is required by the separate erase, chunk and validate send path.
 #![deny(unsafe_code)]
 
 pub mod backup;

@@ -5,11 +5,23 @@ use std::time::{Duration, Instant};
 use mdapex_proto::command::{FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 
 use crate::guard::ProcessProbe;
+use crate::write::FlashPermit;
 use crate::{Error, Result};
 
 pub(crate) mod sealed {
+    use super::*;
+
     /// Only this crate's transports ([`crate::HidTransport`], [`crate::MockTransport`]) exist.
-    pub trait Sealed {}
+    pub trait Sealed {
+        fn exchange_flash(
+            &mut self,
+            permit: &FlashPermit,
+            request: &Output,
+            timeout: Option<Duration>,
+        ) -> Result<Output>;
+
+        fn set_flash_feature(&mut self, permit: &FlashPermit, report: &Feature) -> Result<()>;
+    }
 }
 
 /// Moves reports to and from the keyboard's configuration interface. Payloads never include the
@@ -19,8 +31,7 @@ pub trait Transport: sealed::Sealed {
     fn exchange(&mut self, request: &Output) -> Result<Output> {
         self.exchange_checked(request, ExchangeOptions::default())
     }
-    /// [`Transport::exchange`] with a longer reply timeout, for the flash erase (seconds, not
-    /// milliseconds). Same checks as `exchange`.
+    /// [`Transport::exchange`] with a caller-selected reply timeout. Same allow-list.
     fn exchange_slow(&mut self, request: &Output, timeout: Duration) -> Result<Output> {
         self.exchange_checked(
             request,
@@ -202,6 +213,8 @@ pub struct ExchangeStats {
     pub trailing_error: Option<String>,
     /// Byte count the read of the matching reply returned (64 or 65, see [`input_payload`]).
     pub reply_len: usize,
+    /// The input drain finished and execution reached the output boundary.
+    pub(crate) output_attempted: bool,
 }
 
 fn too_many(command: u8, reports: &[Vec<u8>]) -> Error {
@@ -225,6 +238,24 @@ pub(crate) fn exchange_raw(
     observe_trailing: bool,
     stats: &mut ExchangeStats,
 ) -> Result<Output> {
+    exchange_raw_with(
+        io,
+        request,
+        timeout,
+        observe_trailing,
+        stats,
+        RawIo::write_output,
+    )
+}
+
+pub(crate) fn exchange_raw_with<I: RawIo>(
+    io: &mut I,
+    request: &Output,
+    timeout: Duration,
+    observe_trailing: bool,
+    stats: &mut ExchangeStats,
+    write_output: impl FnOnce(&mut I, &Output) -> Result<()>,
+) -> Result<Output> {
     let command = request[0];
     let mut buf = [0u8; OUTPUT_LEN + 1];
     *stats = ExchangeStats::default();
@@ -238,7 +269,8 @@ pub(crate) fn exchange_raw(
             return Err(too_many(command, &stats.drained));
         }
     }
-    io.write_output(request)?;
+    stats.output_attempted = true;
+    write_output(io, request)?;
     let deadline = Instant::now() + timeout;
     let reply = loop {
         let left = deadline.saturating_duration_since(Instant::now());

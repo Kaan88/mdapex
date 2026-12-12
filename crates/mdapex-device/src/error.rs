@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::write::FlashStep;
 use mdapex_proto::command::ReplyError;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -77,24 +78,14 @@ pub enum Error {
     SlotChanged { index: u8 },
     /// A written slot did not read back as written.
     ReadBack { index: u8 },
-    /// Writing the new profile failed every try; the slot's backup was written back and read back.
-    WriteFailedRestored {
+    /// Another slot differed from its pre-write snapshot during the five-slot check.
+    OtherSlotChanged { index: u8 },
+    /// A flash operation failed at or after the erase may have reached the keyboard.
+    FlashInterrupted {
         index: u8,
-        attempts: usize,
+        step: FlashStep,
         backup: std::path::PathBuf,
-        cause: String,
-    },
-    /// Writing failed and so did writing the backup back: the slot may be empty or damaged.
-    WriteFailedUnrestored {
-        index: u8,
-        backup: std::path::PathBuf,
-        cause: String,
-    },
-    /// The slot was written and read back correctly, but a command after it (`B2` or `34 00`)
-    /// failed. The flash holds the new profile; the keyboard may still run the old one.
-    WrittenFollowUpFailed {
-        index: u8,
-        step: &'static str,
+        validation: Option<(u8, u8)>,
         cause: Box<Error>,
     },
     /// An earlier write failed in this session; the writer refuses everything since.
@@ -159,10 +150,7 @@ impl fmt::Display for Error {
                 crate::live::SUPPORTED_FIRMWARE.join(", ")
             ),
             Error::InvalidSlot { index, reason } => {
-                write!(
-                    f,
-                    "refusing to load slot {index}: it is not a valid profile ({reason})"
-                )
+                write!(f, "slot {index} image is invalid ({reason})")
             }
             Error::Refused(why) => write!(f, "not sent: {why}"),
             Error::MaybeSent {
@@ -177,29 +165,37 @@ impl fmt::Display for Error {
                 "slot {index} changed since the backup at the start of this session (did GG save to it?); nothing was written"
             ),
             Error::ReadBack { index } => write!(f, "slot {index} did not read back as written"),
-            Error::WriteFailedRestored {
+            Error::OtherSlotChanged { index } => {
+                write!(f, "slot {index} differs from its pre-write backup")
+            }
+            Error::FlashInterrupted {
                 index,
-                attempts,
+                step,
                 backup,
+                validation,
                 cause,
-            } => write!(
-                f,
-                "writing slot {index} failed {attempts} times ({cause}); its backup was written back and verified. Backup: {}. Stopping.",
-                backup.display()
-            ),
-            Error::WriteFailedUnrestored {
-                index,
-                backup,
-                cause,
-            } => write!(
-                f,
-                "writing slot {index} failed ({cause}) and writing its backup back failed too: the slot may be empty or damaged. Backup: {}. Stopping; do not write anything else.",
-                backup.display()
-            ),
-            Error::WrittenFollowUpFailed { index, step, cause } => write!(
-                f,
-                "slot {index} was written and verified, but {step} afterwards failed ({cause}). The slot holds the new profile; the keyboard may still run the old one until the slot is loaded again or the keyboard is replugged."
-            ),
+            } => {
+                write!(
+                    f,
+                    "slot {index} flash operation stopped at {step} ({cause}). "
+                )?;
+                match step {
+                    FlashStep::Erase => write!(
+                        f,
+                        "Erase may have happened. Slot {index} may be blank or damaged. "
+                    )?,
+                    FlashStep::Recheck(slot) if slot.index() != *index => write!(
+                        f,
+                        "Target slot {index} matched the intended image on read-back. The other-slot check failed at slot {}. ",
+                        slot.index()
+                    )?,
+                    _ => write!(f, "Slot {index} may be blank or damaged. ")?,
+                }
+                if let Some((a, b)) = validation {
+                    write!(f, "B1 reply bytes 2 and 3 were {a:02X} {b:02X}. ")?;
+                }
+                write!(f, "Recovery backup is in {}.", backup.display())
+            }
             Error::WriterStopped(why) => write!(
                 f,
                 "refusing: an earlier write failed in this session ({why})"

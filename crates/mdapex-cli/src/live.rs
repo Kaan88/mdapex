@@ -144,7 +144,7 @@ fn run_with<T: Transport>(
     );
     match action {
         Action::Reload { active_slot: n } => {
-            let name = read_profile(kb.reader(), n)?.name();
+            let name = Profile::parse(&kb.read_slot(slot(n))?)?.name();
             eprintln!("reloading slot {n} {name:?} (asserted active)");
             let reply = kb.load_profile(slot(n))?;
             println!("sent b2 {n:02x}; reply {}", hex(&reply[..8]));
@@ -166,7 +166,7 @@ fn run_with<T: Transport>(
         } => {
             let key = analog_key(&key)?;
             let level = parse_mm(&mm)?;
-            let base = read_profile(kb.reader(), n)?;
+            let base = Profile::parse(&kb.read_slot(slot(n))?)?;
             let table = plan_actuation(n, &base, key, level)?;
             kb.set_live_actuation(&table)?;
             println!("sent 38 61 (no reply by design); keyboard still answers 90");

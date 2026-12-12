@@ -10,6 +10,7 @@ use mdapex_proto::flash::{CHUNK_LEN, IMAGE_LEN, Slot, chunk_offsets};
 use crate::HidTransport;
 use crate::guard::ProcessProbe;
 use crate::transport::ExchangeOptions;
+use crate::write::FlashPermit;
 use crate::{Result, Transport};
 
 /// Minimum gaps between reports. GG's HIDCONFIG asks for 13 ms between flash feature reports
@@ -96,27 +97,39 @@ impl<T: Transport> Keyboard<T> {
         request: &command::Output,
         options: ExchangeOptions,
     ) -> Result<command::Output> {
-        wait_since(self.last_command, self.pacing.command_gap);
-        // GG never sent an output report sooner than ~15 ms after a feature report.
-        wait_since(self.last_feature, self.pacing.feature_gap);
+        self.wait_to_send(self.pacing.command_gap);
         let r = self.transport.exchange_checked(request, options);
         self.last_command = Some(Instant::now());
         r
     }
 
-    /// [`Keyboard::exchange`] with a longer reply timeout (the flash erase). Crate-private.
-    pub(crate) fn exchange_slow(
+    pub(crate) fn exchange_flash(
         &mut self,
+        permit: &FlashPermit,
         request: &command::Output,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<command::Output> {
-        self.exchange_checked(
-            request,
-            ExchangeOptions {
-                timeout: Some(timeout),
-                ..Default::default()
-            },
-        )
+        self.wait_to_send(self.pacing.command_gap);
+        let result = self.transport.exchange_flash(permit, request, timeout);
+        self.last_command = Some(Instant::now());
+        result
+    }
+
+    pub(crate) fn set_flash_feature(
+        &mut self,
+        permit: &FlashPermit,
+        report: &command::Feature,
+    ) -> Result<()> {
+        // Also pace the first chunk after the erase reply.
+        self.wait_to_send(self.pacing.feature_gap);
+        let result = self.transport.set_flash_feature(permit, report);
+        self.last_feature = Some(Instant::now());
+        result
+    }
+
+    fn wait_to_send(&self, command_gap: Duration) {
+        wait_since(self.last_command, command_gap);
+        wait_since(self.last_feature, self.pacing.feature_gap);
     }
 
     /// Feature SET. Crate-private, like [`Keyboard::exchange`].
@@ -129,8 +142,7 @@ impl<T: Transport> Keyboard<T> {
         report: &command::Feature,
         probe: Option<ProcessProbe>,
     ) -> Result<()> {
-        wait_since(self.last_feature, self.pacing.feature_gap);
-        wait_since(self.last_command, self.pacing.command_gap);
+        self.wait_to_send(self.pacing.command_gap);
         let r = self.transport.set_feature_checked(report, probe);
         self.last_feature = Some(Instant::now());
         r

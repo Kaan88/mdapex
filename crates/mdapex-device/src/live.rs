@@ -42,8 +42,8 @@ The hardware session cannot be converted to a standalone keyboard.
 ```compile_fail
 use mdapex_device::{HidTransport, LiveKeyboard};
 
-fn detach(session: LiveKeyboard<HidTransport>) {
-    let _keyboard = session.into_keyboard();
+fn detach(mut session: LiveKeyboard<HidTransport>, replacement: mdapex_device::Keyboard<HidTransport>) {
+    let _keyboard = std::mem::replace(session.reader(), replacement);
 }
 ```
 "#
@@ -81,6 +81,11 @@ impl LiveKeyboard<MockTransport> {
     /// End a mock session and return its keyboard for inspecting the mock transport.
     pub fn into_keyboard(self) -> Keyboard<MockTransport> {
         self.kb
+    }
+
+    /// Inspect or inject faults into the mock. Hardware has no corresponding accessor.
+    pub fn mock_mut(&mut self) -> &mut MockTransport {
+        self.kb.transport_mut()
     }
 }
 
@@ -124,9 +129,17 @@ impl<T: Transport> LiveKeyboard<T> {
         &self.firmware
     }
 
-    /// The read-only operations (firmware, layout, region, slot reads).
-    pub fn reader(&mut self) -> &mut Keyboard<T> {
+    /// Read the raw image of one onboard slot.
+    pub fn read_slot(&mut self, slot: Slot) -> Result<Vec<u8>> {
+        self.kb.read_slot(slot)
+    }
+
+    pub(crate) fn keyboard_mut(&mut self) -> &mut Keyboard<T> {
         &mut self.kb
+    }
+
+    pub(crate) fn process_probe(&self) -> ProcessProbe {
+        self.probe
     }
 
     pub(crate) fn gate(&self) -> Result<()> {

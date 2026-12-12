@@ -1,8 +1,9 @@
 //! `mdapex`: command-line tool for the SteelSeries Apex Pro TKL (2022). It identifies the
 //! keyboard, backs up the five onboard profiles and shows what is in them (read-only), and with
-//! `live --write` sends volatile, RAM-only commands. Nothing writes flash.
+//! `live --write` sends volatile RAM commands. `flash --write` can rewrite one backed-up slot.
 
 mod dump;
+mod flash;
 mod live;
 mod show;
 mod time;
@@ -23,7 +24,7 @@ use mdapex_device::{Keyboard, LiveKeyboard};
 #[command(
     name = "mdapex",
     version,
-    about = "Apex Pro TKL (2022) tool. Read-only, except `live --write` (RAM only, never flash)."
+    about = "Apex Pro TKL (2022) tool with read-only, volatile and gated flash commands."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -68,6 +69,14 @@ enum Command {
         write: bool,
         #[command(subcommand)]
         action: live::Action,
+    },
+    /// Back up all five slots and plan an identity rewrite or explicitly restore one slot.
+    Flash {
+        /// Enable one flash write after backup and pre-flight checks.
+        #[arg(long)]
+        write: bool,
+        #[command(subcommand)]
+        action: flash::Action,
     },
 }
 
@@ -123,6 +132,7 @@ fn main() -> ExitCode {
         Command::VerifyBackup { dir } => dump::verify(&dir),
         Command::Show { file, slot, oled } => show::run(file, slot, oled),
         Command::Live { write, action } => live::run(write, action),
+        Command::Flash { write, action } => flash::run(write, action),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
