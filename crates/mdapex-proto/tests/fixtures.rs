@@ -144,3 +144,30 @@ fn live_actuation_from_saved_profile_matches_what_gg_sent() {
         assert_eq!(r.to_vec(), frame(expected), "{name}");
     }
 }
+
+/// The setters reproduce GG's own saves byte for byte: starting from one capture, making the
+/// change GG made gives exactly the next capture, and the pre-flight check accepts it. Needs the
+/// private dumps; skips without them.
+#[test]
+fn setters_reproduce_gg_saves() {
+    use mdapex_proto::actuation::Level;
+    use mdapex_proto::edit::{preflight, Edit};
+
+    type Step = (&'static str, &'static str, Box<dyn Fn(&mut Profile)>, Edit);
+    let pairs: [Step; 4] = [
+        ("save_remap_a_to_a.bin", "save_remap_a_to_b.bin", Box::new(|p| p.set_remap(Layer::Normal, a(), 0x05).unwrap()), Edit::Remap(a())),
+        ("save_remap_a_to_b.bin", "save_remap_a_to_c.bin", Box::new(|p| p.set_remap(Layer::Normal, a(), 0x06).unwrap()), Edit::Remap(a())),
+        ("slot_81.bin", "save_act_a_2_0.bin", Box::new(|p| p.set_actuation(a(), Level::new(20).unwrap()).unwrap()), Edit::Actuation(a())),
+        ("save_act_a_2_0.bin", "save_act_a_1_0.bin", Box::new(|p| p.set_actuation(a(), Level::new(10).unwrap()).unwrap()), Edit::Actuation(a())),
+    ];
+    for (from, to, change, edit) in pairs {
+        let (Some(from_raw), Some(to_raw)) = (load(from), load(to)) else { return };
+        let base = Profile::parse(&from_raw).unwrap();
+        let gg = Profile::parse(&to_raw).unwrap();
+        let mut ours = base.clone();
+        change(&mut ours);
+        let changes = preflight(&base, gg.as_bytes(), &[edit])
+            .unwrap_or_else(|e| panic!("{from} -> {to}: GG changed more than the edit owns: {e}"));
+        assert_eq!(ours.as_bytes(), gg.as_bytes(), "{from} -> {to}: ours differs from GG's save ({changes:?})");
+    }
+}
