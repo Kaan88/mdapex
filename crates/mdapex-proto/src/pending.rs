@@ -6,7 +6,9 @@
 //! them, and a test below holds that. They exist so the byte layouts can be written down, typed
 //! and tested ahead of time. A builder moves into [`command`] (and its report shape onto the
 //! allow-list) only after review and a hardware check of that one command (DESIGN.md, M3b for
-//! the OLED and RGB direct writes, M6 for the other live commands).
+//! the OLED and RGB direct writes, M6 for the other live commands). `38 83` is in neither
+//! milestone: it may write flash, so it is not a "RAM only" command until a capture of GG
+//! storing an OLED image (DESIGN.md 9, C2) shows otherwise.
 //!
 //! Each builder says what is known (✅ seen in a capture, 📄 descriptor only) and what is not.
 //! The inputs are typed so that only real keys can be addressed and only the mode values the
@@ -154,7 +156,9 @@ pub fn oled_stop_direct_write() -> Output {
 /// zero padded.
 ///
 /// Unknown: what the `00` byte means, whether this changes only the profile in RAM (like the other
-/// `38` live commands) or also writes flash, and whether it shows the image at once.
+/// `38` live commands) or also writes flash, and whether it shows the image at once. Until that
+/// is known, treat it as a flash write: the full write gate of DESIGN.md 5 applies, not the
+/// rules for volatile commands.
 pub fn set_stored_oled_image(frame: &Frame) -> Feature {
     let mut r = [0u8; FEATURE_LEN];
     r[..3].copy_from_slice(&[CMD_LIVE, LIVE_STORED_OLED, 0x00]);
@@ -208,8 +212,10 @@ pub fn rgb_clear() -> Output {
 /// `38 61 44 02 (hid, h, l) × 68`, zero padded. The same layout as the captured main layer
 /// ([`crate::command::live_actuation`]) with layer byte 2.
 ///
-/// Unknown: whether layer 2 needs a second-actuation binding on the key to do anything, and how
-/// a second point above the main one behaves.
+/// Unknown: whether layer 2 takes its `(h, l)` pairs from the same level table as the main layer
+/// (assumed here, the builder takes an [`ActuationTable`]), whether layer 2 needs a
+/// second-actuation binding on the key to do anything, and how a second point above the main
+/// one behaves.
 pub fn live_second_actuation(table: &ActuationTable) -> Feature {
     let mut r = [0u8; FEATURE_LEN];
     r[..4].copy_from_slice(&[CMD_LIVE, LIVE_HALL_THRESHOLDS, NUM_ANALOG_KEYS as u8, THRESHOLD_LAYER_SECOND]);
@@ -325,8 +331,9 @@ pub struct RapidTapPair {
 /// keys only, no key in two places.
 ///
 /// Unknown: the mode values, whether `i` must start at 0 and run in order (assumed), what the
-/// two trailing zero bytes are, the reply, and whether a key may belong to two pairs (refused
-/// here).
+/// two trailing zero bytes are, the reply, whether a key may belong to two pairs (refused
+/// here), and whether `n = 0` clears the stored pairs (an empty list is refused here, so this
+/// builder cannot remove the last pair).
 pub fn live_rapid_tap_pairs(pairs: &[RapidTapPair]) -> Result<Output, PendingError> {
     if pairs.len() > MAX_RAPID_TAP_PAIRS {
         return Err(PendingError::TooMany { max: MAX_RAPID_TAP_PAIRS, got: pairs.len() });
