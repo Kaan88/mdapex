@@ -12,9 +12,11 @@
 //! [`FlashWriter`] is the gated slot write (erase, chunks, validate, read-back, recovery). It runs
 //! on the mock only: it has no constructor for the HID transport, whose allow-list refuses the
 //! write reports. Nothing here can erase or write the keyboard's flash.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod backup;
+#[cfg(any(windows, test))]
+mod checked_hid;
 mod error;
 pub mod guard;
 #[cfg(windows)]
@@ -24,8 +26,11 @@ pub mod live;
 pub mod mock;
 pub mod transport;
 pub mod write;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod write_lock;
 
-pub use error::{Error, Result};
+pub use error::{Error, LiveRecovery, Result};
 #[cfg(windows)]
 pub use hid::HidTransport;
 pub use keyboard::{Keyboard, Pacing};

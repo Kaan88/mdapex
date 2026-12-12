@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Seek};
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use mdapex_device::transport::ExchangeStats;
 use mdapex_device::{LiveKeyboard, Transport};
 use mdapex_proto::command::{self, FEATURE_LEN, OUTPUT_LEN, Rgb};
 use mdapex_proto::keys::Key;
@@ -73,7 +74,9 @@ impl Action {
                     super::hex(&r[..2])
                 );
                 if let Some(kb) = kb {
-                    let reply = kb.restore_oled()?;
+                    let reply = kb.restore_oled();
+                    print_observed_input(kb.last_exchange());
+                    let reply = reply?;
                     println!("sent 1f 82; reply {}", super::hex(&reply[..8]));
                 }
             }
@@ -86,7 +89,9 @@ impl Action {
                     super::hex(&r[..6])
                 );
                 if let Some(kb) = kb {
-                    kb.set_live_rgb(&colours)?;
+                    let sent = kb.set_live_rgb(&colours);
+                    print_observed_input(kb.last_exchange());
+                    sent?;
                     println!("sent 40; keyboard still answers 90");
                 }
             }
@@ -97,12 +102,30 @@ impl Action {
                     super::hex(&r[..1])
                 );
                 if let Some(kb) = kb {
-                    let reply = kb.clear_rgb()?;
+                    let reply = kb.clear_rgb();
+                    print_observed_input(kb.last_exchange());
+                    let reply = reply?;
                     println!("sent 41; raw reply {}", super::hex(&reply));
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn print_observed_input(stats: &ExchangeStats) {
+    for (when, reports) in [
+        ("queued before output", &stats.drained),
+        ("while waiting for reply", &stats.strays),
+        ("after matching reply", &stats.trailing),
+    ] {
+        for report in reports {
+            println!(
+                "input {when} ({} bytes) {}",
+                report.len(),
+                super::hex(report)
+            );
+        }
     }
 }
 
@@ -179,7 +202,9 @@ fn show_frame(
         oled::FRAME_LEN
     );
     if let Some(kb) = kb {
-        kb.set_live_oled(&packed)?;
+        let sent = kb.set_live_oled(&packed);
+        print_observed_input(kb.last_exchange());
+        sent?;
         println!("sent 1f 81; keyboard still answers 90");
     }
     Ok(())
@@ -188,16 +213,22 @@ fn show_frame(
 fn load_png(input: impl BufRead + Seek, threshold: Option<u8>, dither: bool) -> Result<Frame> {
     use png::ColorType;
 
+    // At most 32 MiB of decoded pixels or expanded RGBA and 8 MiB of intermediate luma.
+    const MAX_PIXELS: u64 = 8 * 1024 * 1024;
     let mut decoder = png::Decoder::new(input);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let (width, height) = decoder.read_header_info()?.size();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(format!("PNG {width}x{height} exceeds the {MAX_PIXELS}-pixel limit").into());
+    }
     let mut reader = decoder.read_info()?;
-    // The decoder's memory limit covers its own buffers. Bound the decoded buffer too.
     let size = reader
         .output_buffer_size()
-        .filter(|&size| size <= png::Limits::default().bytes)
         .ok_or("PNG is too large to decode")?;
     let mut pixels = vec![0; size];
     let info = reader.next_frame(&mut pixels)?;
+    reader.finish()?;
+    drop(reader);
     let (width, height) = (info.width as usize, info.height as usize);
     let pixels = &pixels[..info.buffer_size()];
     let rgba: Vec<u8>;
@@ -273,6 +304,26 @@ mod tests {
         assert!(frame.get(103, 39));
         assert!(!frame.get(104, 39));
         assert_eq!(frame.lit_count(), 40 * 40);
+    }
+
+    #[test]
+    fn png_rejects_a_truncated_iend() {
+        let mut png = Vec::new();
+        let encoder = png::Encoder::new(&mut png, 1, 1);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255]).unwrap();
+        writer.finish().unwrap();
+        png.pop();
+        assert!(load_png(Cursor::new(png), None, false).is_err());
+    }
+
+    #[test]
+    fn png_rejects_oversized_dimensions_before_reading_image_data() {
+        let mut png = Vec::new();
+        let encoder = png::Encoder::new(&mut png, 8192, 8192);
+        drop(encoder.write_header().unwrap());
+        let error = load_png(Cursor::new(png), None, false).unwrap_err();
+        assert!(error.to_string().contains("pixel limit"), "{error}");
     }
 
     #[test]

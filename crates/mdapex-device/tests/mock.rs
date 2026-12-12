@@ -46,7 +46,10 @@ fn stale_input_is_drained_before_the_request() {
     t.queue_stale(reply(&[0xF5, 0, 9]));
     let mut k = kb(t);
     assert_eq!(k.firmware_version().unwrap(), "1.19.7");
-    assert_eq!(k.transport().stats.drained, vec![0x90, 0xF5]);
+    assert_eq!(
+        k.transport().stats.drained,
+        [reply(b"\x90\x00old"), reply(&[0xF5, 0, 9])]
+    );
 }
 
 #[test]
@@ -55,7 +58,10 @@ fn a_few_strays_are_skipped_too_many_fail() {
     t.strays_after_next = vec![reply(&[0x34, 0]), reply(&[0xB2, 0, 1])];
     let mut k = kb(t);
     assert_eq!(k.layout().unwrap(), 1);
-    assert_eq!(k.transport().stats.strays, vec![0x34, 0xB2]);
+    assert_eq!(
+        k.transport().stats.strays,
+        [reply(&[0x34, 0]), reply(&[0xB2, 0, 1])]
+    );
 
     let mut t = k.into_transport();
     t.strays_after_next = vec![reply(&[0x34, 0]); 5];
@@ -308,10 +314,98 @@ fn display_output_errors_are_reported_as_maybe_sent() {
             if matches!(*cause, Error::Reply(ReplyError::Status { command: 0x1F, status: 2 }))
     ));
     k.reader().transport_mut().drop_next_reply = true;
-    assert!(matches!(
-        k.clear_rgb(),
-        Err(Error::MaybeSent { cause, .. }) if matches!(*cause, Error::Timeout { command: 0x41 })
-    ));
+    let err = k.clear_rgb().unwrap_err();
+    assert!(
+        matches!(&err, Error::MaybeSent { cause, .. } if matches!(**cause, Error::Timeout { command: 0x41 }))
+    );
+    let message = err.to_string();
+    assert!(message.contains("check the lighting before any retry"));
+    assert!(!message.contains("reload"));
+}
+
+#[test]
+fn oled_restore_waits_for_82_and_surfaces_same_opcode_status_errors() {
+    let mut k = live(MockTransport::synthetic());
+    let stray = reply(&[0x1F, 0, 0x81, 0xD7]);
+    k.reader().transport_mut().strays_after_next = vec![stray];
+    assert_eq!(k.restore_oled().unwrap(), reply(&[0x1F, 0, 0x82]));
+    assert_eq!(k.last_exchange().strays, [stray]);
+
+    k.reader().transport_mut().strays_after_next = vec![reply(&[0x1F, 2])];
+    assert!(
+        matches!(k.restore_oled(), Err(Error::MaybeSent { cause, .. })
+        if matches!(*cause, Error::Reply(ReplyError::Status { command: 0x1F, status: 2 })))
+    );
+}
+
+#[test]
+fn display_writes_keep_full_input_before_during_and_after_the_reply() {
+    let mut k = live(MockTransport::synthetic());
+    let a = Key::from_name("A").unwrap();
+    for opcode in [0x1F, 0x40, 0x41] {
+        let before = reply(&[opcode, 0, 0x81]);
+        let during = reply(&[0xF2, 0, 0x10]);
+        let mut after = reply(&[opcode, 0, 0x82]);
+        after[63] = 0x98;
+        let t = k.reader().transport_mut();
+        t.report_id_in_reads = opcode == 0x41;
+        t.strays_after_next = vec![during];
+        t.trailing_after_next = vec![after];
+        match opcode {
+            0x1F => {
+                t.input_after_live_feature = vec![before];
+                k.set_live_oled(&Frame::blank()).unwrap();
+            }
+            0x40 => {
+                t.input_after_live_feature = vec![before];
+                k.set_live_rgb(&[(
+                    a,
+                    Rgb {
+                        r: 0xFF,
+                        g: 0,
+                        b: 0,
+                    },
+                )])
+                .unwrap();
+            }
+            0x41 => {
+                t.queue_stale(before);
+                k.clear_rgb().unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let wire = |report| {
+            let mut bytes = Vec::new();
+            if opcode == 0x41 {
+                bytes.push(0);
+            }
+            bytes.extend(report);
+            bytes
+        };
+        let stats = k.last_exchange();
+        assert_eq!(stats.drained, [wire(before)]);
+        assert_eq!(stats.strays, [wire(during)]);
+        assert_eq!(stats.trailing, [wire(after)]);
+    }
+}
+
+#[test]
+fn failed_display_liveness_retains_input_and_calls_for_read_only_recovery() {
+    let mut k = live(MockTransport::synthetic());
+    let reply_to_feature = reply(&[0x1F, 0, 0x81]);
+    let t = k.reader().transport_mut();
+    t.input_after_live_feature = vec![reply_to_feature];
+    t.drop_next_reply = true;
+    let err = k.set_live_oled(&Frame::blank()).unwrap_err();
+    assert!(
+        matches!(&err, Error::MaybeSent { cause, .. } if matches!(**cause, Error::Timeout { command: 0x90 }))
+    );
+    assert_eq!(k.last_exchange().drained, [reply_to_feature]);
+    let message = err.to_string();
+    assert!(message.contains("liveness check failed"));
+    assert!(message.contains("read-only `mdapex dump`"));
+    assert!(!message.contains("oled-restore"));
+    assert!(!message.contains("reload"));
 }
 
 #[test]

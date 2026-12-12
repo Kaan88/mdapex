@@ -1,7 +1,10 @@
 //! The transport seam: real HID or a mock.
 
+use std::time::{Duration, Instant};
+
 use mdapex_proto::command::{FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 
+use crate::guard::ProcessProbe;
 use crate::{Error, Result};
 
 pub(crate) mod sealed {
@@ -12,16 +15,43 @@ pub(crate) mod sealed {
 /// Moves reports to and from the keyboard's configuration interface. Payloads never include the
 /// report ID; implementations add and remove it. Sealed: no other implementation can exist.
 pub trait Transport: sealed::Sealed {
-    /// Send an output report and return the input report that answers it (the one whose first
-    /// byte echoes `request[0]`). Stale input queued before the request is discarded.
-    fn exchange(&mut self, request: &Output) -> Result<Output>;
+    /// Send an output report and return the matching reply. Stale input is recorded and skipped.
+    fn exchange(&mut self, request: &Output) -> Result<Output> {
+        self.exchange_checked(request, ExchangeOptions::default())
+    }
     /// [`Transport::exchange`] with a longer reply timeout, for the flash erase (seconds, not
     /// milliseconds). Same checks as `exchange`.
-    fn exchange_slow(&mut self, request: &Output, timeout: std::time::Duration) -> Result<Output>;
+    fn exchange_slow(&mut self, request: &Output, timeout: Duration) -> Result<Output> {
+        self.exchange_checked(
+            request,
+            ExchangeOptions {
+                timeout: Some(timeout),
+                ..Default::default()
+            },
+        )
+    }
     /// Send a feature report (SET_REPORT, feature).
-    fn set_feature(&mut self, report: &Feature) -> Result<()>;
+    fn set_feature(&mut self, report: &Feature) -> Result<()> {
+        self.set_feature_checked(report, None)
+    }
     /// Fetch a feature report (GET_REPORT, feature).
     fn get_feature(&mut self) -> Result<Feature>;
+    #[doc(hidden)]
+    fn exchange_checked(&mut self, request: &Output, options: ExchangeOptions) -> Result<Output>;
+    #[doc(hidden)]
+    fn set_feature_checked(&mut self, report: &Feature, probe: Option<ProcessProbe>) -> Result<()>;
+    /// Raw input observed during the most recent exchange.
+    fn last_exchange(&self) -> &ExchangeStats;
+}
+
+/// Internal exchange parameters shared by the HID and mock transports.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ExchangeOptions {
+    pub(crate) timeout: Option<Duration>,
+    /// The mock's injected probe. Hardware binds the OS probe to the acquired write lock.
+    pub(crate) probe: Option<ProcessProbe>,
+    pub(crate) observe_trailing: bool,
 }
 
 /// Payload of an input report as `read` returned it. Windows puts the report ID (0) in front of
@@ -87,8 +117,8 @@ mod tests {
 
 /// Raw report I/O underneath [`Transport::exchange`]: what a HID handle offers.
 pub(crate) trait RawIo {
-    /// Write one output report: 65 bytes, report ID 0 first.
-    fn write_output(&mut self, report: &[u8; OUTPUT_LEN + 1]) -> Result<()>;
+    /// Send an output payload after the input queue has been drained.
+    fn write_output(&mut self, report: &Output) -> Result<()>;
     /// Read one input report into `buf`; 0 bytes means nothing arrived within `timeout_ms`.
     fn read_input(&mut self, buf: &mut [u8; OUTPUT_LEN + 1], timeout_ms: i32) -> Result<usize>;
 }
@@ -102,19 +132,35 @@ pub(crate) const MAX_STRAYS: usize = 4;
 /// What [`exchange_raw`] saw, for tracing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExchangeStats {
-    /// Stale reports discarded before the request was sent (first byte of each).
-    pub drained: Vec<u8>,
-    /// Replies to other commands discarded after it (first byte of each).
-    pub strays: Vec<u8>,
+    /// Raw input read before the request was sent, with report ID if the backend returned it.
+    pub drained: Vec<Vec<u8>>,
+    /// Raw input read while waiting for the matching reply.
+    pub strays: Vec<Vec<u8>>,
+    /// Raw input read after the matching reply, when requested, within the same deadline.
+    pub trailing: Vec<Vec<u8>>,
     /// Byte count the read of the matching reply returned (64 or 65, see [`input_payload`]).
     pub reply_len: usize,
 }
 
-/// Drain stale input, send `request`, return the reply that echoes `request[0]`.
+fn too_many(command: u8, reports: &[Vec<u8>]) -> Error {
+    let strays = reports
+        .iter()
+        .map(|r| input_payload(r, r.len()).map_or(0, |p| p[0]))
+        .collect();
+    Error::StrayReplies { command, strays }
+}
+
+fn matches_reply(request: &Output, reply: &Output) -> bool {
+    // A status error can lack a sub-command echo. Pass it to the parser for reporting.
+    reply[0] == request[0] && (request[..2] != [0x1F, 0x82] || reply[1] != 0 || reply[2] == 0x82)
+}
+
+/// Drain stale input, send `request`, and wait for the matching reply.
 pub(crate) fn exchange_raw(
     io: &mut impl RawIo,
     request: &Output,
-    timeout: std::time::Duration,
+    timeout: Duration,
+    observe_trailing: bool,
     stats: &mut ExchangeStats,
 ) -> Result<Output> {
     let command = request[0];
@@ -125,22 +171,15 @@ pub(crate) fn exchange_raw(
         if n == 0 {
             break;
         }
-        stats
-            .drained
-            .push(input_payload(&buf, n).map(|p| p[0]).unwrap_or(0));
+        stats.drained.push(buf[..n.min(buf.len())].to_vec());
         if stats.drained.len() > MAX_DRAIN {
-            return Err(Error::StrayReplies {
-                command,
-                strays: stats.drained.clone(),
-            });
+            return Err(too_many(command, &stats.drained));
         }
     }
-    let mut report = [0u8; OUTPUT_LEN + 1];
-    report[1..].copy_from_slice(request);
-    io.write_output(&report)?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+    io.write_output(request)?;
+    let deadline = Instant::now() + timeout;
+    let reply = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Error::Timeout { command });
         }
@@ -148,17 +187,30 @@ pub(crate) fn exchange_raw(
         if n == 0 {
             continue;
         }
-        let reply = input_payload(&buf, n)?;
-        if reply[0] == command {
-            stats.reply_len = n;
-            return Ok(reply);
+        match input_payload(&buf, n) {
+            Ok(reply) if matches_reply(request, &reply) => {
+                stats.reply_len = n;
+                break reply;
+            }
+            result => {
+                stats.strays.push(buf[..n.min(buf.len())].to_vec());
+                result?;
+            }
         }
-        stats.strays.push(reply[0]);
         if stats.strays.len() > MAX_STRAYS {
-            return Err(Error::StrayReplies {
-                command,
-                strays: stats.strays.clone(),
-            });
+            return Err(too_many(command, &stats.strays));
         }
+    };
+    while observe_trailing && stats.trailing.len() < MAX_DRAIN {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let n = io.read_input(&mut buf, left.as_millis().max(1) as i32)?;
+        if n == 0 {
+            break;
+        }
+        stats.trailing.push(buf[..n.min(buf.len())].to_vec());
     }
+    Ok(reply)
 }

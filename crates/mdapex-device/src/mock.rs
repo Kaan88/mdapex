@@ -24,7 +24,10 @@ use mdapex_proto::flash::{CHUNK_LEN, IMAGE_LEN, Slot};
 use mdapex_proto::flash_write;
 use mdapex_proto::profile::Profile;
 
-use crate::transport::{ExchangeStats, RawIo, Transport, exchange_raw, input_payload};
+use crate::guard::{self, ProcessProbe};
+use crate::transport::{
+    ExchangeOptions, ExchangeStats, RawIo, Transport, exchange_raw, input_payload,
+};
 use crate::{Error, Result};
 
 /// Every report the mock received, in order.
@@ -72,6 +75,10 @@ pub struct MockTransport {
     pub drop_next_reply: bool,
     /// Replies to other commands delivered after the next request, before its own reply.
     pub strays_after_next: Vec<Output>,
+    /// Input delivered after the next output's reply.
+    pub trailing_after_next: Vec<Output>,
+    /// Input delivered when the next valid direct OLED or RGB feature report is sent.
+    pub input_after_live_feature: Vec<Output>,
     /// Active profile index (`B2` sets it). Starts at 1, like the user's keyboard.
     pub active: u8,
     /// Volatile flag (`34` sets it).
@@ -150,6 +157,8 @@ impl MockTransport {
             fail_command: None,
             drop_next_reply: false,
             strays_after_next: Vec::new(),
+            trailing_after_next: Vec::new(),
+            input_after_live_feature: Vec::new(),
             active: 1,
             volatile: false,
             live_actuation: None,
@@ -282,19 +291,19 @@ impl MockTransport {
     }
 }
 
-struct Io<'a>(&'a mut MockTransport);
+struct Io<'a>(&'a mut MockTransport, Option<ProcessProbe>);
 
 impl RawIo for Io<'_> {
-    fn write_output(&mut self, report: &[u8; OUTPUT_LEN + 1]) -> Result<()> {
-        if report[0] != 0 {
-            return Err(Error::Hid("mock: report ID must be 0".into()));
+    fn write_output(&mut self, request: &Output) -> Result<()> {
+        if let Some(probe) = self.1 {
+            guard::require_no_steelseries(probe)?;
         }
-        let request: Output = report[1..].try_into().expect("65 - 1");
-        self.0.sent.push(Sent::Output(request));
-        let answer = self.0.answer(&request)?;
+        self.0.sent.push(Sent::Output(*request));
+        let answer = self.0.answer(request)?;
         let strays = std::mem::take(&mut self.0.strays_after_next);
         self.0.input.extend(strays);
         self.0.input.extend(answer);
+        self.0.input.extend(self.0.trailing_after_next.drain(..));
         Ok(())
     }
 
@@ -316,22 +325,20 @@ impl RawIo for Io<'_> {
 impl crate::transport::sealed::Sealed for MockTransport {}
 
 impl Transport for MockTransport {
-    fn exchange(&mut self, request: &Output) -> Result<Output> {
-        self.exchange_slow(request, Duration::from_millis(20))
-    }
-
     /// The mock answers at once, so the timeout only bounds a dropped reply. An erase's timeout
     /// is recorded in [`MockTransport::erase_timeout`].
-    fn exchange_slow(&mut self, request: &Output, timeout: Duration) -> Result<Output> {
+    fn exchange_checked(&mut self, request: &Output, options: ExchangeOptions) -> Result<Output> {
+        let timeout = options.timeout.unwrap_or(Duration::from_millis(20));
         if request[0] == 0x02 {
             self.erase_timeout = Some(timeout);
         }
         let mut stats = ExchangeStats::default();
         // A dropped reply costs the real timeout on hardware; cap it so tests stay fast.
         let r = exchange_raw(
-            &mut Io(self),
+            &mut Io(self, options.probe),
             request,
             timeout.min(Duration::from_millis(20)),
+            options.observe_trailing,
             &mut stats,
         );
         self.stats = stats;
@@ -344,7 +351,11 @@ impl Transport for MockTransport {
         r
     }
 
-    fn set_feature(&mut self, report: &Feature) -> Result<()> {
+    fn set_feature_checked(&mut self, report: &Feature, probe: Option<ProcessProbe>) -> Result<()> {
+        self.stats = ExchangeStats::default();
+        if let Some(probe) = probe {
+            guard::require_no_steelseries(probe)?;
+        }
         self.sent.push(Sent::SetFeature(Box::new(*report)));
         if command::validate_feature(report).is_err() {
             flash_write::validate_feature(report).map_err(Error::Refused)?;
@@ -369,7 +380,7 @@ impl Transport for MockTransport {
         }
         match report[0] {
             0x38 => self.live_actuation = Some(Box::new(*report)),
-            0x1F | 0x40 => {} // Record the wire report without assuming a hardware effect.
+            0x1F | 0x40 => self.input.extend(self.input_after_live_feature.drain(..)),
             0x83 => {
                 let offset =
                     u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
@@ -390,5 +401,9 @@ impl Transport for MockTransport {
         r[1] = self.status();
         r[2..2 + CHUNK_LEN].copy_from_slice(&self.slot(slot)[offset..offset + CHUNK_LEN]);
         Ok(r)
+    }
+
+    fn last_exchange(&self) -> &ExchangeStats {
+        &self.stats
     }
 }

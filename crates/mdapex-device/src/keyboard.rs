@@ -8,6 +8,8 @@ use mdapex_proto::flash::{CHUNK_LEN, IMAGE_LEN, Slot, chunk_offsets};
 
 #[cfg(windows)]
 use crate::HidTransport;
+use crate::guard::ProcessProbe;
+use crate::transport::ExchangeOptions;
 use crate::{Result, Transport};
 
 /// Minimum gaps between reports. GG's HIDCONFIG asks for 13 ms between flash feature reports
@@ -42,7 +44,7 @@ pub struct Keyboard<T: Transport> {
 impl Keyboard<HidTransport> {
     /// Open the real keyboard with hardware pacing.
     pub fn open() -> Result<Self> {
-        Ok(Keyboard::new(HidTransport::open()?, Pacing::HARDWARE))
+        Ok(Keyboard::new(HidTransport::open(None)?, Pacing::HARDWARE))
     }
 }
 
@@ -86,10 +88,18 @@ impl<T: Transport> Keyboard<T> {
     /// Output report and its reply. Crate-private: the read-only methods below and
     /// [`crate::LiveKeyboard`] are the only callers, each with a fixed builder.
     pub(crate) fn exchange(&mut self, request: &command::Output) -> Result<command::Output> {
+        self.exchange_checked(request, ExchangeOptions::default())
+    }
+
+    pub(crate) fn exchange_checked(
+        &mut self,
+        request: &command::Output,
+        options: ExchangeOptions,
+    ) -> Result<command::Output> {
         wait_since(self.last_command, self.pacing.command_gap);
         // GG never sent an output report sooner than ~15 ms after a feature report.
         wait_since(self.last_feature, self.pacing.feature_gap);
-        let r = self.transport.exchange(request);
+        let r = self.transport.exchange_checked(request, options);
         self.last_command = Some(Instant::now());
         r
     }
@@ -100,18 +110,28 @@ impl<T: Transport> Keyboard<T> {
         request: &command::Output,
         timeout: Duration,
     ) -> Result<command::Output> {
-        wait_since(self.last_command, self.pacing.command_gap);
-        wait_since(self.last_feature, self.pacing.feature_gap);
-        let r = self.transport.exchange_slow(request, timeout);
-        self.last_command = Some(Instant::now());
-        r
+        self.exchange_checked(
+            request,
+            ExchangeOptions {
+                timeout: Some(timeout),
+                ..Default::default()
+            },
+        )
     }
 
     /// Feature SET. Crate-private, like [`Keyboard::exchange`].
     pub(crate) fn set_feature(&mut self, report: &command::Feature) -> Result<()> {
+        self.set_feature_checked(report, None)
+    }
+
+    pub(crate) fn set_feature_checked(
+        &mut self,
+        report: &command::Feature,
+        probe: Option<ProcessProbe>,
+    ) -> Result<()> {
         wait_since(self.last_feature, self.pacing.feature_gap);
         wait_since(self.last_command, self.pacing.command_gap);
-        let r = self.transport.set_feature(report);
+        let r = self.transport.set_feature_checked(report, probe);
         self.last_feature = Some(Instant::now());
         r
     }
@@ -125,7 +145,17 @@ impl<T: Transport> Keyboard<T> {
 
     /// Firmware version string, e.g. `1.19.7` (`90 00`).
     pub fn firmware_version(&mut self) -> Result<String> {
-        let reply = self.exchange(&command::fw_version())?;
+        self.firmware_version_observed(false)
+    }
+
+    pub(crate) fn firmware_version_observed(&mut self, observe_trailing: bool) -> Result<String> {
+        let reply = self.exchange_checked(
+            &command::fw_version(),
+            ExchangeOptions {
+                observe_trailing,
+                ..Default::default()
+            },
+        )?;
         Ok(command::parse_fw_version(&reply)?)
     }
 

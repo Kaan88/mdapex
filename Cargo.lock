@@ -1349,6 +1349,7 @@ version = "0.1.0"
 dependencies = [
  "hidapi",
  "mdapex-proto",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

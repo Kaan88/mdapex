@@ -15,10 +15,11 @@ use mdapex_proto::keys::Key;
 use mdapex_proto::oled::Frame;
 use mdapex_proto::profile::Profile;
 
-#[cfg(windows)]
-use crate::HidTransport;
 use crate::guard::{self, ProcessProbe};
-use crate::{Error, Keyboard, MockTransport, Result, Transport};
+use crate::transport::{ExchangeOptions, ExchangeStats};
+use crate::{Error, Keyboard, LiveRecovery, MockTransport, Result, Transport};
+#[cfg(windows)]
+use crate::{HidTransport, Pacing, write_lock::WriteLock};
 
 /// Firmware versions allowed by the volatile write gate. M3b commands still need hardware tests.
 pub const SUPPORTED_FIRMWARE: &[&str] = &["1.19.7"];
@@ -47,8 +48,10 @@ impl LiveKeyboard<HidTransport> {
     /// Check for SteelSeries software **before** opening the device, then open it and pass the
     /// rest of the gate. The process probe is always the real one here.
     pub fn open() -> Result<Self> {
+        let lock = WriteLock::acquire()?;
         guard::require_no_steelseries(guard::any_steelseries_processes)?;
-        LiveKeyboard::new(Keyboard::open()?, guard::any_steelseries_processes)
+        let keyboard = Keyboard::new(HidTransport::open(Some(lock))?, Pacing::HARDWARE);
+        LiveKeyboard::new(keyboard, guard::any_steelseries_processes)
     }
 }
 
@@ -63,7 +66,7 @@ impl LiveKeyboard<MockTransport> {
 
 /// Wrap an error from a state-changing command: once the report was handed to the transport, a
 /// failure no longer proves that nothing reached the keyboard.
-fn after_send(command: &str, e: Error) -> Error {
+fn after_send(command: &str, e: Error, recovery: LiveRecovery) -> Error {
     match e {
         // Refused by the allow-list or the gate before anything was written.
         Error::Refused(_)
@@ -73,6 +76,7 @@ fn after_send(command: &str, e: Error) -> Error {
         cause => Error::MaybeSent {
             command: command.into(),
             cause: Box::new(cause),
+            recovery,
         },
     }
 }
@@ -110,10 +114,15 @@ impl<T: Transport> LiveKeyboard<T> {
     }
 
     pub(crate) fn gate(&self) -> Result<()> {
+        self.check_not_stopped()?;
+        guard::require_no_steelseries(self.probe)
+    }
+
+    fn check_not_stopped(&self) -> Result<()> {
         if let Some(why) = &self.stopped {
             return Err(Error::WriterStopped(why.clone()));
         }
-        guard::require_no_steelseries(self.probe)
+        Ok(())
     }
 
     /// Make the session read-only for good: every later state-changing command is refused.
@@ -132,8 +141,25 @@ impl<T: Transport> LiveKeyboard<T> {
         }
     }
 
+    /// Input observed during the last exchange, including raw drained, stray and trailing reports.
+    pub fn last_exchange(&self) -> &ExchangeStats {
+        self.kb.transport().last_exchange()
+    }
+
+    fn send_live_output(&mut self, report: &Output, observe_trailing: bool) -> Result<Output> {
+        self.check_not_stopped()?;
+        self.kb.exchange_checked(
+            report,
+            ExchangeOptions {
+                probe: Some(self.probe),
+                observe_trailing,
+                ..Default::default()
+            },
+        )
+    }
+
     /// Load (activate) a profile slot: `B2 <index>`. Loading the **active** slot again is the
-    /// undo for every live change. Loading another slot switches profiles, with unknown
+    /// verified undo for live actuation. Loading another slot switches profiles, with unknown
     /// persistence; callers must make sure `slot` is the active one.
     ///
     /// The slot is read first (read-only) and must parse as a valid profile (CRC, schemas);
@@ -146,13 +172,12 @@ impl<T: Transport> LiveKeyboard<T> {
                 reason: e.to_string(),
             });
         }
-        self.gate()?;
         let what = format!("b2 {:02x}", slot.index());
+        let recovery = LiveRecovery::ReloadProfile;
         let reply = self
-            .kb
-            .exchange(&command::load_profile(slot))
-            .map_err(|e| after_send(&what, e))?;
-        command::parse_load_profile(&reply).map_err(|e| after_send(&what, e.into()))?;
+            .send_live_output(&command::load_profile(slot), false)
+            .map_err(|e| after_send(&what, e, recovery))?;
+        command::parse_load_profile(&reply).map_err(|e| after_send(&what, e.into(), recovery))?;
         self.pause(LOAD_SETTLE);
         Ok(reply)
     }
@@ -161,13 +186,12 @@ impl<T: Transport> LiveKeyboard<T> {
     /// (`34 01` is never sent: it was not captured, and the transports refuse it.)
     /// Returns the raw reply.
     pub fn clear_volatile(&mut self) -> Result<Output> {
-        self.gate()?;
         let what = "34 00";
+        let recovery = LiveRecovery::ReloadProfile;
         let reply = self
-            .kb
-            .exchange(&command::set_volatile(false))
-            .map_err(|e| after_send(what, e))?;
-        command::parse_set_volatile(&reply).map_err(|e| after_send(what, e.into()))?;
+            .send_live_output(&command::set_volatile(false), false)
+            .map_err(|e| after_send(what, e, recovery))?;
+        command::parse_set_volatile(&reply).map_err(|e| after_send(what, e.into(), recovery))?;
         Ok(reply)
     }
 
@@ -175,58 +199,79 @@ impl<T: Transport> LiveKeyboard<T> {
     /// [`LiveKeyboard::load_profile`] of the active slot. The keyboard does not answer the feature
     /// report, so after a pause a firmware query (`90`, read-only) confirms it still responds.
     pub fn set_live_actuation(&mut self, table: &ActuationTable) -> Result<()> {
-        self.send_live_feature(&command::live_actuation(table), "38 61 (live actuation)")
+        self.send_live_feature(
+            &command::live_actuation(table),
+            "38 61 (live actuation)",
+            LiveRecovery::ReloadProfile,
+            false,
+        )
     }
 
     /// Show a temporary OLED frame (`1F 81`), then check that the keyboard still answers `90`.
     pub fn set_live_oled(&mut self, frame: &Frame) -> Result<()> {
-        self.send_live_feature(&command::oled_direct_write(frame), "1f 81 (direct OLED)")
+        self.send_live_feature(
+            &command::oled_direct_write(frame),
+            "1f 81 (direct OLED)",
+            LiveRecovery::RestoreOled,
+            true,
+        )
     }
 
     /// Restore the profile OLED image (`1F 82`) and return the `1F 00 82` reply.
     pub fn restore_oled(&mut self) -> Result<Output> {
-        self.gate()?;
         let what = "1f 82 (restore OLED)";
+        let recovery = LiveRecovery::Replug;
         let reply = self
-            .kb
-            .exchange(&command::oled_stop_direct_write())
-            .map_err(|e| after_send(what, e))?;
-        command::parse_oled_stop_direct_write(&reply).map_err(|e| after_send(what, e.into()))?;
+            .send_live_output(&command::oled_stop_direct_write(), false)
+            .map_err(|e| after_send(what, e, recovery))?;
+        command::parse_oled_stop_direct_write(&reply)
+            .map_err(|e| after_send(what, e.into(), recovery))?;
         Ok(reply)
     }
 
     /// Change the selected keys' lighting (`40`), then check that the keyboard still answers `90`.
     pub fn set_live_rgb(&mut self, colours: &[(Key, Rgb)]) -> Result<()> {
         let report = command::rgb_direct(colours).map_err(Error::Refused)?;
-        self.send_live_feature(&report, "40 (direct RGB)")
+        self.send_live_feature(&report, "40 (direct RGB)", LiveRecovery::ClearRgb, true)
     }
 
     /// Clear direct RGB (`41`). Return the raw matching reply since its format is undocumented.
     pub fn clear_rgb(&mut self) -> Result<Output> {
-        self.gate()?;
-        self.kb
-            .exchange(&command::rgb_clear())
-            .map_err(|e| after_send("41 (clear RGB)", e))
+        self.send_live_output(&command::rgb_clear(), true)
+            .map_err(|e| after_send("41 (clear RGB)", e, LiveRecovery::ObserveRgbClear))
     }
 
-    fn send_live_feature(&mut self, report: &Feature, what: &str) -> Result<()> {
-        self.gate()?;
+    fn send_live_feature(
+        &mut self,
+        report: &Feature,
+        what: &str,
+        recovery: LiveRecovery,
+        observe: bool,
+    ) -> Result<()> {
+        self.check_not_stopped()?;
         self.kb
-            .set_feature(report)
-            .map_err(|e| after_send(what, e))?;
+            .set_feature_checked(report, Some(self.probe))
+            .map_err(|e| after_send(what, e, recovery))?;
         self.pause(LIVE_SETTLE);
+        let liveness_recovery = if observe {
+            LiveRecovery::ReplugAfterLiveness
+        } else {
+            recovery
+        };
+        let liveness_failed = |cause: Error| Error::MaybeSent {
+            command: what.into(),
+            cause: Box::new(cause),
+            recovery: liveness_recovery,
+        };
         let fw = self
             .kb
-            .firmware_version()
-            .map_err(|e| after_send(what, e))?;
+            .firmware_version_observed(observe)
+            .map_err(liveness_failed)?;
         if fw != self.firmware {
-            return Err(after_send(
-                what,
-                Error::Hid(format!(
-                    "firmware answered {fw:?} afterwards, {:?} before",
-                    self.firmware
-                )),
-            ));
+            return Err(liveness_failed(Error::Hid(format!(
+                "firmware answered {fw:?} afterwards, {:?} before",
+                self.firmware
+            ))));
         }
         Ok(())
     }

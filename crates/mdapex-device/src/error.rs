@@ -4,12 +4,38 @@ use mdapex_proto::command::ReplyError;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// How to recover when a live command may have reached the keyboard.
+#[derive(Debug, Clone, Copy)]
+pub enum LiveRecovery {
+    ReloadProfile,
+    RestoreOled,
+    ClearRgb,
+    ObserveRgbClear,
+    Replug,
+    ReplugAfterLiveness,
+}
+
+impl fmt::Display for LiveRecovery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReloadProfile => "`mdapex live --write reload --active-slot <n>` returns to the stored profile",
+            Self::RestoreOled => "If the keyboard responds, try `mdapex live --write oled-restore` once. Replug if the screen stays wrong",
+            Self::ClearRgb => "If the keyboard responds, try `mdapex live --write rgb-clear` once. Replug if the lighting stays wrong",
+            Self::ObserveRgbClear => "Record the error and check the lighting before any retry. Replug if the lighting stays wrong",
+            Self::Replug => "Replug and use a read-only `mdapex dump`",
+            Self::ReplugAfterLiveness => "The post-write `90` liveness check failed. Stop writes, replug, and use a read-only `mdapex dump`",
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     /// The HID layer failed (open, write, read, feature report).
     Hid(String),
     /// No configuration interface of an Apex Pro TKL (2022) was found.
     NotFound { seen: Vec<String> },
+    /// More than one matching configuration collection was found.
+    MultipleKeyboards,
     /// The keyboard is in bootloader mode (PID 0x1629). Nothing in this project talks to it.
     Bootloader,
     /// The configuration collection is not on USB interface 1, so it is not the interface the
@@ -27,6 +53,10 @@ pub enum Error {
     SteelSeriesRunning(Vec<String>),
     /// Write gate: the process list could not be read, so GG cannot be ruled out.
     ProcessCheckFailed,
+    /// Another mdapex writer holds the Windows session lock.
+    WriteSessionBusy,
+    /// The Windows session lock could not be created.
+    WriteLockUnavailable(std::io::Error),
     /// Write gate: the firmware is not one the write commands were verified on.
     UnsupportedFirmware(String),
     /// A slot was not loaded because its contents do not parse as a valid profile.
@@ -34,7 +64,11 @@ pub enum Error {
     /// The transport refused a report that is not on the allow-list. Nothing was sent.
     Refused(String),
     /// A state-changing command failed after it may already have reached the keyboard.
-    MaybeSent { command: String, cause: Box<Error> },
+    MaybeSent {
+        command: String,
+        cause: Box<Error>,
+        recovery: LiveRecovery,
+    },
     /// The backup store failed; nothing was written to the keyboard.
     Backup(crate::backup::BackupError),
     /// The new profile failed the pre-flight check; nothing was written.
@@ -79,6 +113,10 @@ impl fmt::Display for Error {
                 "found the keyboard but not its configuration interface (usage page FFC0, usage 1); interfaces seen: {}",
                 seen.join(", ")
             ),
+            Error::MultipleKeyboards => write!(
+                f,
+                "found more than one Apex Pro TKL (2022) configuration interface (USB 1038:1628). Keep only the intended keyboard connected"
+            ),
             Error::Bootloader => write!(
                 f,
                 "the keyboard is in bootloader mode (USB 1038:1629); unplug and replug it, this tool will not talk to the bootloader"
@@ -108,6 +146,13 @@ impl fmt::Display for Error {
                 f,
                 "refusing to write: could not list running processes to rule out SteelSeries GG"
             ),
+            Error::WriteSessionBusy => write!(
+                f,
+                "another mdapex write session is running. Close it before trying again"
+            ),
+            Error::WriteLockUnavailable(e) => {
+                write!(f, "could not acquire the mdapex write-session lock ({e})")
+            }
             Error::UnsupportedFirmware(v) => write!(
                 f,
                 "refusing to write: firmware {v} is not one this tool was verified on ({})",
@@ -120,10 +165,11 @@ impl fmt::Display for Error {
                 )
             }
             Error::Refused(why) => write!(f, "not sent: {why}"),
-            Error::MaybeSent { command, cause } => write!(
-                f,
-                "{command} may have been sent; the keyboard's state is unknown ({cause}). `mdapex live --write reload --active-slot <n>` returns to the stored profile"
-            ),
+            Error::MaybeSent {
+                command,
+                cause,
+                recovery,
+            } => write!(f, "{command} may have been sent ({cause}). {recovery}"),
             Error::Backup(e) => write!(f, "backup: {e}; nothing was written"),
             Error::Preflight(e) => write!(f, "{e}; nothing was written"),
             Error::SlotChanged { index } => write!(
