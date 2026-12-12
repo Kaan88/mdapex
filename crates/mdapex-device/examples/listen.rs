@@ -21,7 +21,10 @@ const PID: u16 = 0x1628;
 
 #[cfg(windows)]
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(not(windows))]
@@ -32,12 +35,23 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    let secs: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(60);
+    let secs: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
     let api = HidApi::new().expect("hidapi init");
 
     println!("collections of {VID:04x}:{PID:04x}:");
-    for d in api.device_list().filter(|d| d.vendor_id() == VID && d.product_id() == PID) {
-        println!("  if {} page {:04x} usage {:04x}", d.interface_number(), d.usage_page(), d.usage());
+    for d in api
+        .device_list()
+        .filter(|d| d.vendor_id() == VID && d.product_id() == PID)
+    {
+        println!(
+            "  if {} page {:04x} usage {:04x}",
+            d.interface_number(),
+            d.usage_page(),
+            d.usage()
+        );
     }
 
     let start = Instant::now();

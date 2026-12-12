@@ -37,7 +37,12 @@ const LIVE_HALL_THRESHOLDS: u8 = 0x61;
 const THRESHOLD_LAYER_MAIN: u8 = 0x00;
 
 /// Command bytes of the read-only commands.
-pub const READ_ONLY_COMMANDS: &[u8] = &[CMD_FLASH_READ, CMD_FW_VERSION, CMD_READ_LAYOUT, CMD_READ_REGION];
+pub const READ_ONLY_COMMANDS: &[u8] = &[
+    CMD_FLASH_READ,
+    CMD_FW_VERSION,
+    CMD_READ_LAYOUT,
+    CMD_READ_REGION,
+];
 /// Command bytes of the volatile (RAM-only) commands.
 pub const VOLATILE_COMMANDS: &[u8] = &[CMD_LOAD_PROFILE, CMD_SET_VOLATILE, CMD_LIVE];
 /// Every command byte this module can build: exactly the two lists above. A test checks every
@@ -106,7 +111,12 @@ pub fn set_volatile(volatile: bool) -> Output {
 /// `B2` or a power cycle.
 pub fn live_actuation(table: &ActuationTable) -> Feature {
     let mut r = [0u8; FEATURE_LEN];
-    r[..4].copy_from_slice(&[CMD_LIVE, LIVE_HALL_THRESHOLDS, NUM_ANALOG_KEYS as u8, THRESHOLD_LAYER_MAIN]);
+    r[..4].copy_from_slice(&[
+        CMD_LIVE,
+        LIVE_HALL_THRESHOLDS,
+        NUM_ANALOG_KEYS as u8,
+        THRESHOLD_LAYER_MAIN,
+    ]);
     for (i, (hid, h, l)) in table.triples().enumerate() {
         r[4 + 3 * i..7 + 3 * i].copy_from_slice(&[hid, h, l]);
     }
@@ -126,7 +136,10 @@ pub fn validate_output(r: &Output) -> Result<(), String> {
         _ => false,
     };
     if !shape_ok || r[2..].iter().any(|&b| b != 0) {
-        return Err(format!("output report {:02x?} is not on the allow-list", &r[..4]));
+        return Err(format!(
+            "output report {:02x?} is not on the allow-list",
+            &r[..4]
+        ));
     }
     Ok(())
 }
@@ -137,7 +150,12 @@ pub fn validate_output(r: &Output) -> Result<(), String> {
 /// Everything after the payload must be zero. Called by the HID transport, like
 /// [`validate_output`].
 pub fn validate_feature(r: &Feature) -> Result<(), String> {
-    let refuse = |why: &str| Err(format!("feature report {:02x?} is not on the allow-list ({why})", &r[..9]));
+    let refuse = |why: &str| {
+        Err(format!(
+            "feature report {:02x?} is not on the allow-list ({why})",
+            &r[..9]
+        ))
+    };
     let end = match (r[0], r[1]) {
         (CMD_FLASH_READ, PROFILE_FS) => {
             let size = u16::from_le_bytes([r[3], r[4]]) as usize;
@@ -145,7 +163,10 @@ pub fn validate_feature(r: &Feature) -> Result<(), String> {
             if !Slot::ALL.iter().any(|s| s.file_id() == r[2]) {
                 return refuse("not a profile slot file");
             }
-            if size != CHUNK_LEN || !offset.is_multiple_of(CHUNK_LEN) || offset + size > crate::flash::IMAGE_LEN {
+            if size != CHUNK_LEN
+                || !offset.is_multiple_of(CHUNK_LEN)
+                || offset + size > crate::flash::IMAGE_LEN
+            {
                 return refuse("chunk size or offset");
             }
             9
@@ -159,7 +180,9 @@ pub fn validate_feature(r: &Feature) -> Result<(), String> {
                 if t[0] != hid {
                     return refuse("key order");
                 }
-                if crate::actuation::Level::from_thresholds(t[1], t[2]).map(|l| l.thresholds()) != Some((t[1], t[2])) {
+                if crate::actuation::Level::from_thresholds(t[1], t[2]).map(|l| l.thresholds())
+                    != Some((t[1], t[2]))
+                {
                     return refuse("thresholds not from the level table");
                 }
             }
@@ -189,7 +212,10 @@ impl fmt::Display for ReplyError {
                 write!(f, "reply to command {got:02x}, expected {expected:02x}")
             }
             ReplyError::Status { command, status } => {
-                write!(f, "keyboard returned status {status:02x} for command {command:02x}")
+                write!(
+                    f,
+                    "keyboard returned status {status:02x} for command {command:02x}"
+                )
             }
         }
     }
@@ -199,10 +225,16 @@ impl std::error::Error for ReplyError {}
 
 fn check(reply: &[u8], command: u8) -> Result<(), ReplyError> {
     if reply[0] != command {
-        return Err(ReplyError::WrongCommand { expected: command, got: reply[0] });
+        return Err(ReplyError::WrongCommand {
+            expected: command,
+            got: reply[0],
+        });
     }
     if reply[1] != 0 {
-        return Err(ReplyError::Status { command, status: reply[1] });
+        return Err(ReplyError::Status {
+            command,
+            status: reply[1],
+        });
     }
     Ok(())
 }
@@ -251,20 +283,32 @@ mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
     fn flash_read_matches_capture() {
         // GG at start-up: read slot 0x80 at offset 0, then slot 0x80 at offset 500.
-        assert_eq!(&flash_read(Slot::Slot0, 0)[..9], &hex("830180f40100000000")[..]);
-        assert_eq!(&flash_read(Slot::Slot0, 500)[..9], &hex("830180f401f4010000")[..]);
+        assert_eq!(
+            &flash_read(Slot::Slot0, 0)[..9],
+            &hex("830180f40100000000")[..]
+        );
+        assert_eq!(
+            &flash_read(Slot::Slot0, 500)[..9],
+            &hex("830180f401f4010000")[..]
+        );
         assert!(flash_read(Slot::Slot0, 0)[9..].iter().all(|&b| b == 0));
     }
 
     #[test]
     fn parses_captured_replies() {
-        assert_eq!(parse_fw_version(&output(&hex("9000312e31392e37"))).unwrap(), "1.19.7");
+        assert_eq!(
+            parse_fw_version(&output(&hex("9000312e31392e37"))).unwrap(),
+            "1.19.7"
+        );
         assert_eq!(parse_layout(&output(&hex("f20001"))).unwrap(), 1);
         assert_eq!(parse_region(&output(&hex("f50001"))).unwrap(), 1);
     }
@@ -273,11 +317,17 @@ mod tests {
     fn rejects_wrong_echo_and_error_status() {
         assert_eq!(
             parse_layout(&output(&hex("f50001"))),
-            Err(ReplyError::WrongCommand { expected: 0xF2, got: 0xF5 })
+            Err(ReplyError::WrongCommand {
+                expected: 0xF2,
+                got: 0xF5
+            })
         );
         assert_eq!(
             parse_layout(&output(&hex("f20101"))),
-            Err(ReplyError::Status { command: 0xF2, status: 1 })
+            Err(ReplyError::Status {
+                command: 0xF2,
+                status: 1
+            })
         );
     }
 
@@ -330,11 +380,17 @@ mod tests {
         assert_eq!(parse_set_volatile(&output(&hex("3400"))), Ok(()));
         assert_eq!(
             parse_load_profile(&output(&hex("340001"))),
-            Err(ReplyError::WrongCommand { expected: 0xB2, got: 0x34 })
+            Err(ReplyError::WrongCommand {
+                expected: 0xB2,
+                got: 0x34
+            })
         );
         assert_eq!(
             parse_set_volatile(&output(&hex("3401"))),
-            Err(ReplyError::Status { command: 0x34, status: 1 })
+            Err(ReplyError::Status {
+                command: 0x34,
+                status: 1
+            })
         );
     }
 
@@ -363,7 +419,10 @@ mod tests {
         built.sort_unstable();
         let mut allowed = ALLOWED.to_vec();
         allowed.sort_unstable();
-        assert_eq!(built, allowed, "BUILT_COMMANDS changed: review before extending the allow-list");
+        assert_eq!(
+            built, allowed,
+            "BUILT_COMMANDS changed: review before extending the allow-list"
+        );
         let mut lists = [READ_ONLY_COMMANDS, VOLATILE_COMMANDS].concat();
         lists.sort_unstable();
         assert_eq!(lists, allowed);
@@ -402,7 +461,10 @@ mod tests {
     #[test]
     fn validators_refuse_dangerous_and_malformed_reports() {
         // Output: erase (even of a slot), region write, unknown commands, out-of-range args.
-        for bad in ["020181", "020102", "75", "7501", "b205", "b2ff", "3401", "3402", "9001", "41", "1f82", "b101", "0090"] {
+        for bad in [
+            "020181", "020102", "75", "7501", "b205", "b2ff", "3401", "3402", "9001", "41", "1f82",
+            "b101", "0090",
+        ] {
             assert!(validate_output(&output(&hex(bad))).is_err(), "{bad}");
         }
         // Trailing junk after an allowed command.

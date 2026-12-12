@@ -19,10 +19,15 @@ pub struct Pacing {
 }
 
 impl Pacing {
-    pub const HARDWARE: Pacing =
-        Pacing { feature_gap: Duration::from_millis(15), command_gap: Duration::from_millis(10) };
+    pub const HARDWARE: Pacing = Pacing {
+        feature_gap: Duration::from_millis(15),
+        command_gap: Duration::from_millis(10),
+    };
     /// For mocks.
-    pub const NONE: Pacing = Pacing { feature_gap: Duration::ZERO, command_gap: Duration::ZERO };
+    pub const NONE: Pacing = Pacing {
+        feature_gap: Duration::ZERO,
+        command_gap: Duration::ZERO,
+    };
 }
 
 /// The keyboard, through some [`Transport`]. One owner, no concurrent access.
@@ -66,13 +71,17 @@ impl Keyboard<crate::MockTransport> {
 
 impl<T: Transport> Keyboard<T> {
     pub fn new(transport: T, pacing: Pacing) -> Self {
-        Keyboard { transport, pacing, last_feature: None, last_command: None }
+        Keyboard {
+            transport,
+            pacing,
+            last_feature: None,
+            last_command: None,
+        }
     }
 
     pub fn transport(&self) -> &T {
         &self.transport
     }
-
 
     /// Output report and its reply. Crate-private: the read-only methods below and
     /// [`crate::LiveKeyboard`] are the only callers, each with a fixed builder.
@@ -86,7 +95,11 @@ impl<T: Transport> Keyboard<T> {
     }
 
     /// [`Keyboard::exchange`] with a longer reply timeout (the flash erase). Crate-private.
-    pub(crate) fn exchange_slow(&mut self, request: &command::Output, timeout: Duration) -> Result<command::Output> {
+    pub(crate) fn exchange_slow(
+        &mut self,
+        request: &command::Output,
+        timeout: Duration,
+    ) -> Result<command::Output> {
         wait_since(self.last_command, self.pacing.command_gap);
         wait_since(self.last_feature, self.pacing.feature_gap);
         let r = self.transport.exchange_slow(request, timeout);

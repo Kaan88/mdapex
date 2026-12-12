@@ -4,10 +4,12 @@
 use std::path::PathBuf;
 
 use mdapex_proto::keys::Key;
-use mdapex_proto::profile::{Layer, Profile, CRC_OFFSET, FUNCTION_KEY};
+use mdapex_proto::profile::{CRC_OFFSET, FUNCTION_KEY, Layer, Profile};
 
 fn load(name: &str) -> Option<Vec<u8>> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local").join(name);
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/local")
+        .join(name);
     match std::fs::read(&p) {
         Ok(b) => Some(b),
         Err(_) => {
@@ -23,7 +25,13 @@ fn a() -> Key {
 
 #[test]
 fn all_slots_parse_and_reimage_identically() {
-    for name in ["slot_80.bin", "slot_81.bin", "slot_82.bin", "slot_83.bin", "slot_84.bin"] {
+    for name in [
+        "slot_80.bin",
+        "slot_81.bin",
+        "slot_82.bin",
+        "slot_83.bin",
+        "slot_84.bin",
+    ] {
         let Some(raw) = load(name) else { return };
         let p = Profile::parse(&raw).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(p.to_image(), raw, "{name}: image round trip");
@@ -48,7 +56,11 @@ fn remap_saves_decode() {
 
 #[test]
 fn actuation_saves_decode() {
-    for (name, level) in [("save_act_a_2_0.bin", 20), ("save_act_a_1_0.bin", 10), ("slot_81.bin", 18)] {
+    for (name, level) in [
+        ("save_act_a_2_0.bin", 20),
+        ("save_act_a_1_0.bin", 10),
+        ("slot_81.bin", 18),
+    ] {
         let Some(raw) = load(name) else { return };
         let p = Profile::parse(&raw).unwrap();
         assert_eq!(p.actuation(a()).unwrap().get(), level, "{name}");
@@ -60,7 +72,9 @@ fn actuation_saves_decode() {
 
 #[test]
 fn corrupt_byte_fails_crc() {
-    let Some(mut raw) = load("slot_81.bin") else { return };
+    let Some(mut raw) = load("slot_81.bin") else {
+        return;
+    };
     raw[100] ^= 1;
     assert!(Profile::parse(&raw).is_err());
     raw[100] ^= 1;
@@ -70,7 +84,12 @@ fn corrupt_byte_fails_crc() {
 
 /// Byte offsets where two images differ.
 fn diff(a: &[u8], b: &[u8]) -> Vec<usize> {
-    a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect()
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 fn is_crc(i: usize) -> bool {
@@ -85,7 +104,10 @@ fn remap_diff_is_one_key_code_and_the_crc() {
     let d = diff(&b, &c);
     // A is firmware index 29: entry at 80 + 29 * 5 = 225 (function), key_codes[0] at 226.
     assert!(d.contains(&226));
-    assert!(d.iter().all(|&i| i == 226 || is_crc(i)), "unexpected diff {d:?}");
+    assert!(
+        d.iter().all(|&i| i == 226 || is_crc(i)),
+        "unexpected diff {d:?}"
+    );
 }
 
 #[test]
@@ -96,12 +118,17 @@ fn actuation_diff_is_one_threshold_pair_and_the_crc() {
     let d = diff(&x, &y);
     let (h, l) = (1084 + 29, 1154 + 29);
     assert!(d.contains(&h) && d.contains(&l));
-    assert!(d.iter().all(|&i| i == h || i == l || is_crc(i)), "unexpected diff {d:?}");
+    assert!(
+        d.iter().all(|&i| i == h || i == l || is_crc(i)),
+        "unexpected diff {d:?}"
+    );
 }
 
 #[test]
 fn oled_image_is_a_picture() {
-    let Some(raw) = load("slot_81.bin") else { return };
+    let Some(raw) = load("slot_81.bin") else {
+        return;
+    };
     let p = Profile::parse(&raw).unwrap();
     let lit = p.oled().iter().map(|b| b.count_ones()).sum::<u32>();
     // Neither blank nor inverted: a logo and the word "zoo" (checked by eye with --nocapture).
@@ -111,7 +138,9 @@ fn oled_image_is_a_picture() {
 
 #[test]
 fn parse_error_keeps_the_bytes() {
-    let Some(mut raw) = load("slot_80.bin") else { return };
+    let Some(mut raw) = load("slot_80.bin") else {
+        return;
+    };
     raw[4] ^= 0x20;
     let e = Profile::parse(&raw).unwrap_err();
     assert_eq!(e.bytes, raw);
@@ -137,7 +166,10 @@ fn live_actuation_from_saved_profile_matches_what_gg_sent() {
     use mdapex_proto::command::live_actuation;
     // GG sent `38 61` (frames 25 / 121) and then saved these profiles: the table built from each
     // saved profile must reproduce, all 644 bytes, the report GG sent just before.
-    for (name, expected) in [("save_act_a_2_0.bin", FRAME_25), ("save_act_a_1_0.bin", FRAME_121)] {
+    for (name, expected) in [
+        ("save_act_a_2_0.bin", FRAME_25),
+        ("save_act_a_1_0.bin", FRAME_121),
+    ] {
         let Some(raw) = load(name) else { return };
         let p = Profile::parse(&raw).unwrap();
         let r = live_actuation(&ActuationTable::from_profile(&p).unwrap());
@@ -151,23 +183,49 @@ fn live_actuation_from_saved_profile_matches_what_gg_sent() {
 #[test]
 fn setters_reproduce_gg_saves() {
     use mdapex_proto::actuation::Level;
-    use mdapex_proto::edit::{preflight, Edit};
+    use mdapex_proto::edit::{Edit, preflight};
 
     type Step = (&'static str, &'static str, Box<dyn Fn(&mut Profile)>, Edit);
     let pairs: [Step; 4] = [
-        ("save_remap_a_to_a.bin", "save_remap_a_to_b.bin", Box::new(|p| p.set_remap(Layer::Normal, a(), 0x05).unwrap()), Edit::Remap(a())),
-        ("save_remap_a_to_b.bin", "save_remap_a_to_c.bin", Box::new(|p| p.set_remap(Layer::Normal, a(), 0x06).unwrap()), Edit::Remap(a())),
-        ("slot_81.bin", "save_act_a_2_0.bin", Box::new(|p| p.set_actuation(a(), Level::new(20).unwrap()).unwrap()), Edit::Actuation(a())),
-        ("save_act_a_2_0.bin", "save_act_a_1_0.bin", Box::new(|p| p.set_actuation(a(), Level::new(10).unwrap()).unwrap()), Edit::Actuation(a())),
+        (
+            "save_remap_a_to_a.bin",
+            "save_remap_a_to_b.bin",
+            Box::new(|p| p.set_remap(Layer::Normal, a(), 0x05).unwrap()),
+            Edit::Remap(a()),
+        ),
+        (
+            "save_remap_a_to_b.bin",
+            "save_remap_a_to_c.bin",
+            Box::new(|p| p.set_remap(Layer::Normal, a(), 0x06).unwrap()),
+            Edit::Remap(a()),
+        ),
+        (
+            "slot_81.bin",
+            "save_act_a_2_0.bin",
+            Box::new(|p| p.set_actuation(a(), Level::new(20).unwrap()).unwrap()),
+            Edit::Actuation(a()),
+        ),
+        (
+            "save_act_a_2_0.bin",
+            "save_act_a_1_0.bin",
+            Box::new(|p| p.set_actuation(a(), Level::new(10).unwrap()).unwrap()),
+            Edit::Actuation(a()),
+        ),
     ];
     for (from, to, change, edit) in pairs {
-        let (Some(from_raw), Some(to_raw)) = (load(from), load(to)) else { return };
+        let (Some(from_raw), Some(to_raw)) = (load(from), load(to)) else {
+            return;
+        };
         let base = Profile::parse(&from_raw).unwrap();
         let gg = Profile::parse(&to_raw).unwrap();
         let mut ours = base.clone();
         change(&mut ours);
         let changes = preflight(&base, gg.as_bytes(), &[edit])
             .unwrap_or_else(|e| panic!("{from} -> {to}: GG changed more than the edit owns: {e}"));
-        assert_eq!(ours.as_bytes(), gg.as_bytes(), "{from} -> {to}: ours differs from GG's save ({changes:?})");
+        assert_eq!(
+            ours.as_bytes(),
+            gg.as_bytes(),
+            "{from} -> {to}: ours differs from GG's save ({changes:?})"
+        );
     }
 }

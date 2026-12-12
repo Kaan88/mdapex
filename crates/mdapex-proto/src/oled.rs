@@ -64,8 +64,12 @@ pub enum ImageError {
 impl fmt::Display for ImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ImageError::Length { expected, got } => write!(f, "image has {got} bytes, expected {expected}"),
-            ImageError::Dimensions { width, height } => write!(f, "image size {width}×{height} is not usable"),
+            ImageError::Length { expected, got } => {
+                write!(f, "image has {got} bytes, expected {expected}")
+            }
+            ImageError::Dimensions { width, height } => {
+                write!(f, "image size {width}×{height} is not usable")
+            }
         }
     }
 }
@@ -79,12 +83,18 @@ fn image_len(width: usize, height: usize, bytes_per_pixel: usize) -> Result<usiz
     if width == 0 || height == 0 {
         return Err(bad);
     }
-    width.checked_mul(height).and_then(|n| n.checked_mul(bytes_per_pixel)).ok_or(bad)
+    width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(bytes_per_pixel))
+        .ok_or(bad)
 }
 
 fn check_len(data: &[u8], expected: usize) -> Result<(), ImageError> {
     if data.len() != expected {
-        return Err(ImageError::Length { expected, got: data.len() });
+        return Err(ImageError::Length {
+            expected,
+            got: data.len(),
+        });
     }
     Ok(())
 }
@@ -110,20 +120,26 @@ impl From<[u8; FRAME_LEN]> for Frame {
 
 impl fmt::Debug for Frame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Frame").field("lit", &self.lit_count()).finish_non_exhaustive()
+        f.debug_struct("Frame")
+            .field("lit", &self.lit_count())
+            .finish_non_exhaustive()
     }
 }
 
 impl Frame {
     /// Every pixel dark.
     pub const fn blank() -> Frame {
-        Frame { bytes: [0; FRAME_LEN] }
+        Frame {
+            bytes: [0; FRAME_LEN],
+        }
     }
 
     /// A frame from its 640 packed bytes (for example a profile's stored image).
     pub fn from_slice(bytes: &[u8]) -> Result<Frame, ImageError> {
-        let bytes: [u8; FRAME_LEN] =
-            bytes.try_into().map_err(|_| ImageError::Length { expected: FRAME_LEN, got: bytes.len() })?;
+        let bytes: [u8; FRAME_LEN] = bytes.try_into().map_err(|_| ImageError::Length {
+            expected: FRAME_LEN,
+            got: bytes.len(),
+        })?;
         Ok(Frame { bytes })
     }
 
@@ -274,7 +290,8 @@ pub fn fit_luma(luma: &[u8], width: usize, height: usize) -> Result<Vec<u8>, Ima
                 sum += row[x0..x1].iter().map(|&v| v as u128).sum::<u128>();
             }
             let count = ((y1 - y0) * (x1 - x0)) as u128;
-            out[(oy + dy) as usize * WIDTH + (ox + dx) as usize] = ((sum + count / 2) / count) as u8;
+            out[(oy + dy) as usize * WIDTH + (ox + dx) as usize] =
+                ((sum + count / 2) / count) as u8;
         }
     }
     Ok(out)
@@ -309,8 +326,13 @@ mod tests {
     #[test]
     fn bit_order() {
         // (0,0) is bit 7 of byte 0; (8,0) starts byte 1; (0,1) starts byte 16 (16 bytes a row).
-        let cases =
-            [((0, 0), 0, 0x80), ((7, 0), 0, 0x01), ((8, 0), 1, 0x80), ((0, 1), 16, 0x80), ((127, 39), 639, 0x01)];
+        let cases = [
+            ((0, 0), 0, 0x80),
+            ((7, 0), 0, 0x01),
+            ((8, 0), 1, 0x80),
+            ((0, 1), 16, 0x80),
+            ((127, 39), 639, 0x01),
+        ];
         for ((x, y), byte, bit) in cases {
             let f = only(x, y);
             let mut expected = [0u8; FRAME_LEN];
@@ -341,7 +363,13 @@ mod tests {
         assert_eq!(f.as_bytes(), &bytes);
         assert_eq!(Frame::from_slice(&bytes).unwrap(), f);
         assert_eq!(f.to_text(), to_text(&bytes));
-        assert_eq!(Frame::from_slice(&bytes[1..]), Err(ImageError::Length { expected: FRAME_LEN, got: FRAME_LEN - 1 }));
+        assert_eq!(
+            Frame::from_slice(&bytes[1..]),
+            Err(ImageError::Length {
+                expected: FRAME_LEN,
+                got: FRAME_LEN - 1
+            })
+        );
         assert!(Frame::from_slice(&[]).is_err());
     }
 
@@ -351,11 +379,25 @@ mod tests {
         let f = Frame::from(bytes);
         let rgba = f.to_rgba(LIT_WHITE, UNLIT_BLACK);
         assert_eq!(rgba.len(), PIXELS * 4);
-        assert_eq!(&rgba[..4], if f.get(0, 0) { &LIT_WHITE } else { &UNLIT_BLACK });
+        assert_eq!(
+            &rgba[..4],
+            if f.get(0, 0) {
+                &LIT_WHITE
+            } else {
+                &UNLIT_BLACK
+            }
+        );
         let luma = luma_from_rgba(&rgba, WIDTH, HEIGHT).unwrap();
         assert!(luma.iter().all(|&v| v == 0 || v == 255));
-        assert_eq!(Frame::from_luma_threshold(&luma, DEFAULT_THRESHOLD).unwrap(), f);
-        assert_eq!(Frame::from_luma_dithered(&luma).unwrap(), f, "pure black and white need no dithering");
+        assert_eq!(
+            Frame::from_luma_threshold(&luma, DEFAULT_THRESHOLD).unwrap(),
+            f
+        );
+        assert_eq!(
+            Frame::from_luma_dithered(&luma).unwrap(),
+            f,
+            "pure black and white need no dithering"
+        );
         // Custom colours land on the right pixels.
         let red = [0xFF, 0, 0, 0xFF];
         let clear = [0, 0, 0, 0];
@@ -367,21 +409,58 @@ mod tests {
     fn all_black_and_all_white() {
         let black = vec![0u8; PIXELS];
         let white = vec![255u8; PIXELS];
-        assert_eq!(Frame::from_luma_threshold(&black, DEFAULT_THRESHOLD).unwrap().lit_count(), 0);
-        assert_eq!(Frame::from_luma_threshold(&white, DEFAULT_THRESHOLD).unwrap().lit_count(), PIXELS);
+        assert_eq!(
+            Frame::from_luma_threshold(&black, DEFAULT_THRESHOLD)
+                .unwrap()
+                .lit_count(),
+            0
+        );
+        assert_eq!(
+            Frame::from_luma_threshold(&white, DEFAULT_THRESHOLD)
+                .unwrap()
+                .lit_count(),
+            PIXELS
+        );
         assert_eq!(Frame::from_luma_dithered(&black).unwrap().lit_count(), 0);
-        assert_eq!(Frame::from_luma_dithered(&white).unwrap().lit_count(), PIXELS);
-        assert!(Frame::from_luma_threshold(&white, 255).unwrap().as_bytes().iter().all(|&b| b == 0xFF));
+        assert_eq!(
+            Frame::from_luma_dithered(&white).unwrap().lit_count(),
+            PIXELS
+        );
+        assert!(
+            Frame::from_luma_threshold(&white, 255)
+                .unwrap()
+                .as_bytes()
+                .iter()
+                .all(|&b| b == 0xFF)
+        );
         assert_eq!(Frame::default(), Frame::blank());
     }
 
     #[test]
     fn threshold_edges() {
         let grey = |v: u8| vec![v; PIXELS];
-        assert_eq!(Frame::from_luma_threshold(&grey(127), 128).unwrap().lit_count(), 0);
-        assert_eq!(Frame::from_luma_threshold(&grey(128), 128).unwrap().lit_count(), PIXELS);
-        assert_eq!(Frame::from_luma_threshold(&grey(0), 0).unwrap().lit_count(), PIXELS);
-        assert_eq!(Frame::from_luma_threshold(&grey(254), 255).unwrap().lit_count(), 0);
+        assert_eq!(
+            Frame::from_luma_threshold(&grey(127), 128)
+                .unwrap()
+                .lit_count(),
+            0
+        );
+        assert_eq!(
+            Frame::from_luma_threshold(&grey(128), 128)
+                .unwrap()
+                .lit_count(),
+            PIXELS
+        );
+        assert_eq!(
+            Frame::from_luma_threshold(&grey(0), 0).unwrap().lit_count(),
+            PIXELS
+        );
+        assert_eq!(
+            Frame::from_luma_threshold(&grey(254), 255)
+                .unwrap()
+                .lit_count(),
+            0
+        );
         // One bright pixel at (9, 3) lights exactly that bit.
         let mut luma = grey(0);
         luma[3 * WIDTH + 9] = 200;
@@ -391,7 +470,10 @@ mod tests {
     #[test]
     fn dithered_mid_grey_is_half_lit() {
         for (v, lo, hi) in [(128u8, 0.47, 0.53), (64, 0.22, 0.28), (192, 0.72, 0.78)] {
-            let lit = Frame::from_luma_dithered(&vec![v; PIXELS]).unwrap().lit_count() as f64 / PIXELS as f64;
+            let lit = Frame::from_luma_dithered(&vec![v; PIXELS])
+                .unwrap()
+                .lit_count() as f64
+                / PIXELS as f64;
             assert!(lit > lo && lit < hi, "grey {v}: {lit}");
         }
         // The pattern is spread out: no row of mid grey is all lit or all dark.
@@ -403,7 +485,11 @@ mod tests {
 
     #[test]
     fn dithering_keeps_the_average() {
-        let lit = |v: u8| Frame::from_luma_dithered(&vec![v; PIXELS]).unwrap().lit_count();
+        let lit = |v: u8| {
+            Frame::from_luma_dithered(&vec![v; PIXELS])
+                .unwrap()
+                .lit_count()
+        };
         // A mid-grey field lights about half the pixels.
         let half = lit(128) as f64 / PIXELS as f64;
         assert!((half - 0.5).abs() < 0.01, "mid grey: {half}");
@@ -412,7 +498,10 @@ mod tests {
         for v in [2u8, 3, 5, 10, 16, 32, 64, 192, 224, 240, 250, 253] {
             let expected = v as f64 * PIXELS as f64 / 255.0;
             let got = lit(v) as f64;
-            assert!((got - expected).abs() < 0.01 * PIXELS as f64, "grey {v}: {got} lit, expected {expected}");
+            assert!(
+                (got - expected).abs() < 0.01 * PIXELS as f64,
+                "grey {v}: {got} lit, expected {expected}"
+            );
         }
         // Near-black still lights something and near-white still leaves something dark; dividing
         // each share by 16 and dropping the remainder lost all of it.
@@ -424,24 +513,54 @@ mod tests {
     fn wrong_sizes_are_errors() {
         for len in [0, 1, PIXELS - 1, PIXELS + 1, PIXELS * 4] {
             let data = vec![0u8; len];
-            let e = ImageError::Length { expected: PIXELS, got: len };
+            let e = ImageError::Length {
+                expected: PIXELS,
+                got: len,
+            };
             assert_eq!(Frame::from_luma_threshold(&data, 128), Err(e));
             assert!(Frame::from_luma_dithered(&data).is_err());
         }
-        assert_eq!(fit_luma(&[], 0, 5), Err(ImageError::Dimensions { width: 0, height: 5 }));
-        assert_eq!(fit_luma(&[], 5, 0), Err(ImageError::Dimensions { width: 5, height: 0 }));
-        assert_eq!(fit_luma(&[], 1, 1), Err(ImageError::Length { expected: 1, got: 0 }));
+        assert_eq!(
+            fit_luma(&[], 0, 5),
+            Err(ImageError::Dimensions {
+                width: 0,
+                height: 5
+            })
+        );
+        assert_eq!(
+            fit_luma(&[], 5, 0),
+            Err(ImageError::Dimensions {
+                width: 5,
+                height: 0
+            })
+        );
+        assert_eq!(
+            fit_luma(&[], 1, 1),
+            Err(ImageError::Length {
+                expected: 1,
+                got: 0
+            })
+        );
         assert!(fit_luma(&[0; 4], usize::MAX, 2).is_err());
         assert!(luma_from_rgba(&[0; 3], 1, 1).is_err());
         assert!(luma_from_rgba(&[], usize::MAX / 2, 3).is_err());
         assert!(luma_from_rgba(&[], 0, 0).is_err());
-        assert!(!ImageError::Dimensions { width: 0, height: 0 }.to_string().is_empty());
+        assert!(
+            !ImageError::Dimensions {
+                width: 0,
+                height: 0
+            }
+            .to_string()
+            .is_empty()
+        );
     }
 
     #[test]
     fn rgba_to_luma() {
         // White, black, red, transparent white, half-transparent white.
-        let px = [255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 255, 128];
+        let px = [
+            255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 255, 128,
+        ];
         assert_eq!(luma_from_rgba(&px, 5, 1).unwrap(), vec![255, 0, 76, 0, 128]);
     }
 
@@ -454,7 +573,9 @@ mod tests {
     #[test]
     fn fit_shrinks_with_a_box_filter() {
         // 256×80 checkerboard of single pixels: every 2×2 block averages to mid grey.
-        let luma: Vec<u8> = (0..256 * 80).map(|i| if (i % 256 + i / 256) % 2 == 0 { 0 } else { 255 }).collect();
+        let luma: Vec<u8> = (0..256 * 80)
+            .map(|i| if (i % 256 + i / 256) % 2 == 0 { 0 } else { 255 })
+            .collect();
         let out = fit_luma(&luma, 256, 80).unwrap();
         assert!(out.iter().all(|&v| v == 128), "{:?}", &out[..4]);
     }
@@ -465,15 +586,30 @@ mod tests {
         let out = fit_luma(&[255; 128 * 10], 128, 10).unwrap();
         for y in 0..HEIGHT {
             let expected = if (15..25).contains(&y) { 255 } else { 0 };
-            assert!(out[y * WIDTH..(y + 1) * WIDTH].iter().all(|&v| v == expected), "row {y}");
+            assert!(
+                out[y * WIDTH..(y + 1) * WIDTH]
+                    .iter()
+                    .all(|&v| v == expected),
+                "row {y}"
+            );
         }
         // Square: 1×1 white → a 40×40 block, centred (columns 44..84).
         let out = fit_luma(&[255], 1, 1).unwrap();
         for (i, &v) in out.iter().enumerate() {
-            assert_eq!(v, if (44..84).contains(&(i % WIDTH)) { 255 } else { 0 }, "pixel {i}");
+            assert_eq!(
+                v,
+                if (44..84).contains(&(i % WIDTH)) {
+                    255
+                } else {
+                    0
+                },
+                "pixel {i}"
+            );
         }
         // Very tall: 4×400, left half white → one column (never zero), averaged to mid grey.
-        let tall: Vec<u8> = (0..4 * 400).map(|i| if i % 4 < 2 { 255 } else { 0 }).collect();
+        let tall: Vec<u8> = (0..4 * 400)
+            .map(|i| if i % 4 < 2 { 255 } else { 0 })
+            .collect();
         let out = fit_luma(&tall, 4, 400).unwrap();
         let lit: Vec<usize> = (0..WIDTH).filter(|&x| out[x] != 0).collect();
         assert_eq!(lit, vec![63]);
@@ -485,7 +621,10 @@ mod tests {
         // 7×1 stripes stretched to 128×18 (rows 11..29): 128/7 is not a whole number.
         let stripes: Vec<u8> = (0..7).map(|x| if x % 2 == 0 { 255 } else { 0 }).collect();
         let out = fit_luma(&stripes, 7, 1).unwrap();
-        assert!(out.iter().all(|&v| v == 0 || v == 255), "grey pixel in {out:?}");
+        assert!(
+            out.iter().all(|&v| v == 0 || v == 255),
+            "grey pixel in {out:?}"
+        );
         // Every source column shows up, in order, as runs of 18 or 19 pixels.
         let row = &out[20 * WIDTH..21 * WIDTH];
         let mut runs = vec![(row[0], 0usize)];
@@ -495,10 +634,15 @@ mod tests {
                 _ => runs.push((v, 1)),
             }
         }
-        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![255, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(
+            runs.iter().map(|r| r.0).collect::<Vec<_>>(),
+            vec![255, 0, 255, 0, 255, 0, 255]
+        );
         assert!(runs.iter().all(|r| (18..=19).contains(&r.1)), "{runs:?}");
         // A 7×7 checkerboard enlarged to 40×40: still only black and white.
-        let board: Vec<u8> = (0..49).map(|i| if (i % 7 + i / 7) % 2 == 0 { 255 } else { 0 }).collect();
+        let board: Vec<u8> = (0..49)
+            .map(|i| if (i % 7 + i / 7) % 2 == 0 { 255 } else { 0 })
+            .collect();
         let out = fit_luma(&board, 7, 7).unwrap();
         assert!(out.iter().all(|&v| v == 0 || v == 255));
     }

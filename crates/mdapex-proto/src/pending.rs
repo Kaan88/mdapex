@@ -92,7 +92,9 @@ impl fmt::Display for PendingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PendingError::Empty => write!(f, "no keys given"),
-            PendingError::TooMany { max, got } => write!(f, "{got} entries, at most {max} fit in one report"),
+            PendingError::TooMany { max, got } => {
+                write!(f, "{got} entries, at most {max} fit in one report")
+            }
             PendingError::Duplicate(k) => write!(f, "key {} given twice", k.name()),
             PendingError::NotAnalog(k) => write!(f, "key {} is not an analog key", k.name()),
             PendingError::NoLed(k) => write!(f, "key {} has no LED", k.name()),
@@ -126,7 +128,11 @@ fn check_keys(keys: impl Iterator<Item = Key>, max: usize) -> Result<(), Pending
 }
 
 fn analog(k: Key) -> Result<u8, PendingError> {
-    if k.is_analog() { Ok(k.default_hid()) } else { Err(PendingError::NotAnalog(k)) }
+    if k.is_analog() {
+        Ok(k.default_hid())
+    } else {
+        Err(PendingError::NotAnalog(k))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -218,7 +224,12 @@ pub fn rgb_clear() -> Output {
 /// one behaves.
 pub fn live_second_actuation(table: &ActuationTable) -> Feature {
     let mut r = [0u8; FEATURE_LEN];
-    r[..4].copy_from_slice(&[CMD_LIVE, LIVE_HALL_THRESHOLDS, NUM_ANALOG_KEYS as u8, THRESHOLD_LAYER_SECOND]);
+    r[..4].copy_from_slice(&[
+        CMD_LIVE,
+        LIVE_HALL_THRESHOLDS,
+        NUM_ANALOG_KEYS as u8,
+        THRESHOLD_LAYER_SECOND,
+    ]);
     for (i, (hid, h, l)) in table.triples().enumerate() {
         r[4 + 3 * i..7 + 3 * i].copy_from_slice(&[hid, h, l]);
     }
@@ -238,7 +249,12 @@ pub enum ReleaseMode {
 }
 
 impl ReleaseMode {
-    pub const ALL: [ReleaseMode; 4] = [ReleaseMode::Mode0, ReleaseMode::Mode2, ReleaseMode::Mode3, ReleaseMode::Mode4];
+    pub const ALL: [ReleaseMode; 4] = [
+        ReleaseMode::Mode0,
+        ReleaseMode::Mode2,
+        ReleaseMode::Mode3,
+        ReleaseMode::Mode4,
+    ];
 
     /// The mode for a byte, if it is one of the four allowed values.
     pub fn from_byte(b: u8) -> Option<ReleaseMode> {
@@ -336,17 +352,30 @@ pub struct RapidTapPair {
 /// builder cannot remove the last pair).
 pub fn live_rapid_tap_pairs(pairs: &[RapidTapPair]) -> Result<Output, PendingError> {
     if pairs.len() > MAX_RAPID_TAP_PAIRS {
-        return Err(PendingError::TooMany { max: MAX_RAPID_TAP_PAIRS, got: pairs.len() });
+        return Err(PendingError::TooMany {
+            max: MAX_RAPID_TAP_PAIRS,
+            got: pairs.len(),
+        });
     }
     if let Some(p) = pairs.iter().find(|p| p.first == p.second) {
         return Err(PendingError::SameKey(p.first));
     }
-    check_keys(pairs.iter().flat_map(|p| [p.first, p.second]), 2 * MAX_RAPID_TAP_PAIRS)?;
+    check_keys(
+        pairs.iter().flat_map(|p| [p.first, p.second]),
+        2 * MAX_RAPID_TAP_PAIRS,
+    )?;
     let mut r = [0u8; OUTPUT_LEN];
     r[..3].copy_from_slice(&[CMD_LIVE, LIVE_RAPID_TAP_PAIRS, pairs.len() as u8]);
     for (i, p) in pairs.iter().enumerate() {
         let mode = p.mode.get() | if p.report_both { RAPID_TAP_BOTH } else { 0 };
-        r[3 + 6 * i..9 + 6 * i].copy_from_slice(&[i as u8, analog(p.first)?, analog(p.second)?, mode, 0, 0]);
+        r[3 + 6 * i..9 + 6 * i].copy_from_slice(&[
+            i as u8,
+            analog(p.first)?,
+            analog(p.second)?,
+            mode,
+            0,
+            0,
+        ]);
     }
     Ok(r)
 }
@@ -359,7 +388,10 @@ mod tests {
 
     fn hex(s: &str) -> Vec<u8> {
         let s: String = s.split_whitespace().collect();
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     fn feature(prefix: &str) -> Feature {
@@ -381,20 +413,41 @@ mod tests {
     }
 
     fn pair(a: &str, b: &str, mode: u8, both: bool) -> RapidTapPair {
-        RapidTapPair { first: key(a), second: key(b), mode: RapidTapMode::new(mode).unwrap(), report_both: both }
+        RapidTapPair {
+            first: key(a),
+            second: key(b),
+            mode: RapidTapMode::new(mode).unwrap(),
+            report_both: both,
+        }
     }
 
     /// `n` pairs of neighbouring analog keys (in firmware order).
     fn analog_pairs(n: usize, mode: u8, both: bool) -> Vec<RapidTapPair> {
         let analog: Vec<Key> = Key::all().filter(|k| k.is_analog()).collect();
         let mode = RapidTapMode::new(mode).unwrap();
-        analog.chunks(2).take(n).map(|c| RapidTapPair { first: c[0], second: c[1], mode, report_both: both }).collect()
+        analog
+            .chunks(2)
+            .take(n)
+            .map(|c| RapidTapPair {
+                first: c[0],
+                second: c[1],
+                mode,
+                report_both: both,
+            })
+            .collect()
     }
 
     /// One report of every kind this module builds, including the largest.
     fn every_builder() -> Vec<Vec<u8>> {
-        let red = Rgb { r: 0xFF, g: 0, b: 0 };
-        let lit: Vec<(Key, Rgb)> = Key::all().filter(|k| !k.is_oled_key()).map(|k| (k, red)).collect();
+        let red = Rgb {
+            r: 0xFF,
+            g: 0,
+            b: 0,
+        };
+        let lit: Vec<(Key, Rgb)> = Key::all()
+            .filter(|k| !k.is_oled_key())
+            .map(|k| (k, red))
+            .collect();
         let analog: Vec<Key> = Key::all().filter(|k| k.is_analog()).collect();
         let mut v = vec![
             oled_direct_write(&Frame::blank()).to_vec(),
@@ -406,16 +459,23 @@ mod tests {
             rgb_clear().to_vec(),
             live_second_actuation(&ActuationTable::uniform(Level::MIN)).to_vec(),
             live_second_actuation(&ActuationTable::uniform(Level::new(18).unwrap())).to_vec(),
-            live_rt_sensitivity(&[(key("A"), Sensitivity::MAX)]).unwrap().to_vec(),
+            live_rt_sensitivity(&[(key("A"), Sensitivity::MAX)])
+                .unwrap()
+                .to_vec(),
             live_rapid_tap_enable(false).to_vec(),
             live_rapid_tap_enable(true).to_vec(),
-            live_rapid_tap_pairs(&[pair("A", "D", 0, false)]).unwrap().to_vec(),
-            live_rapid_tap_pairs(&analog_pairs(MAX_RAPID_TAP_PAIRS, 0, true)).unwrap().to_vec(),
+            live_rapid_tap_pairs(&[pair("A", "D", 0, false)])
+                .unwrap()
+                .to_vec(),
+            live_rapid_tap_pairs(&analog_pairs(MAX_RAPID_TAP_PAIRS, 0, true))
+                .unwrap()
+                .to_vec(),
         ];
         for m in ReleaseMode::ALL {
             v.push(live_release_mode(&[(key("A"), m)]).unwrap().to_vec());
         }
-        let all_modes: Vec<(Key, ReleaseMode)> = analog.iter().map(|&k| (k, ReleaseMode::Mode2)).collect();
+        let all_modes: Vec<(Key, ReleaseMode)> =
+            analog.iter().map(|&k| (k, ReleaseMode::Mode2)).collect();
         v.push(live_release_mode(&all_modes).unwrap().to_vec());
         v
     }
@@ -429,9 +489,15 @@ mod tests {
                 FEATURE_LEN => validate_feature(&r.clone().try_into().unwrap()).is_err(),
                 n => panic!("report of {n} bytes"),
             };
-            assert!(refused, "the allow-list accepts pending report {:02x?}", &r[..4]);
             assert!(
-                PENDING_COMMANDS.iter().any(|&(c, s)| c == r[0] && s.is_none_or(|s| s == r[1])),
+                refused,
+                "the allow-list accepts pending report {:02x?}",
+                &r[..4]
+            );
+            assert!(
+                PENDING_COMMANDS
+                    .iter()
+                    .any(|&(c, s)| c == r[0] && s.is_none_or(|s| s == r[1])),
                 "{:02x?} missing from PENDING_COMMANDS",
                 &r[..2]
             );
@@ -458,19 +524,26 @@ mod tests {
         // The last byte of the frame is the last non-zero byte: 642 / 643 bytes of 644.
         assert!(oled_direct_write(&f)[642..].iter().all(|&b| b == 0));
         assert!(set_stored_oled_image(&f)[643..].iter().all(|&b| b == 0));
-        assert_eq!(oled_stop_direct_write().to_vec(), [hex("1f82"), vec![0; 62]].concat());
+        assert_eq!(
+            oled_stop_direct_write().to_vec(),
+            [hex("1f82"), vec![0; 62]].concat()
+        );
     }
 
     #[test]
     fn rgb_layouts() {
         let c = |r, g, b| Rgb { r, g, b };
-        let r = rgb_direct(&[(key("A"), c(0xFF, 0x80, 0x01)), (key("Esc"), c(0, 0, 0xFF))]).unwrap();
+        let r =
+            rgb_direct(&[(key("A"), c(0xFF, 0x80, 0x01)), (key("Esc"), c(0, 0, 0xFF))]).unwrap();
         assert_eq!(r, feature("4002 04ff8001 290000ff"));
         assert_eq!(rgb_clear().to_vec(), [vec![0x41], vec![0; 63]].concat());
         // Every key with an LED fits in one report.
         let n = Key::all().filter(|k| !k.is_oled_key()).count();
         assert!(n <= MAX_RGB_KEYS && n <= u8::MAX as usize);
-        let all: Vec<(Key, Rgb)> = Key::all().filter(|k| !k.is_oled_key()).map(|k| (k, c(1, 2, 3))).collect();
+        let all: Vec<(Key, Rgb)> = Key::all()
+            .filter(|k| !k.is_oled_key())
+            .map(|k| (k, c(1, 2, 3)))
+            .collect();
         let r = rgb_direct(&all).unwrap();
         assert_eq!(r[1] as usize, n);
         assert!(r[2 + 4 * n..].iter().all(|&b| b == 0));
@@ -482,8 +555,14 @@ mod tests {
         let c = Rgb { r: 1, g: 2, b: 3 };
         let oled = Key::all().find(|k| k.is_oled_key()).unwrap();
         assert_eq!(rgb_direct(&[]), Err(PendingError::Empty));
-        assert_eq!(rgb_direct(&[(key("A"), c), (key("A"), c)]), Err(PendingError::Duplicate(key("A"))));
-        assert_eq!(rgb_direct(&[(key("A"), c), (oled, c)]), Err(PendingError::NoLed(oled)));
+        assert_eq!(
+            rgb_direct(&[(key("A"), c), (key("A"), c)]),
+            Err(PendingError::Duplicate(key("A")))
+        );
+        assert_eq!(
+            rgb_direct(&[(key("A"), c), (oled, c)]),
+            Err(PendingError::NoLed(oled))
+        );
     }
 
     #[test]
@@ -501,7 +580,11 @@ mod tests {
 
     #[test]
     fn release_mode_layout() {
-        let r = live_release_mode(&[(key("A"), ReleaseMode::Mode2), (key("D"), ReleaseMode::Mode4)]).unwrap();
+        let r = live_release_mode(&[
+            (key("A"), ReleaseMode::Mode2),
+            (key("D"), ReleaseMode::Mode4),
+        ])
+        .unwrap();
         assert_eq!(r, feature("386202 0402 0704"));
         for m in ReleaseMode::ALL {
             assert_eq!(ReleaseMode::from_byte(m as u8), Some(m));
@@ -510,7 +593,10 @@ mod tests {
         assert_eq!(ReleaseMode::from_byte(5), None);
         assert_eq!(live_release_mode(&[]), Err(PendingError::Empty));
         let esc = key("Esc");
-        assert_eq!(live_release_mode(&[(esc, ReleaseMode::Mode0)]), Err(PendingError::NotAnalog(esc)));
+        assert_eq!(
+            live_release_mode(&[(esc, ReleaseMode::Mode0)]),
+            Err(PendingError::NotAnalog(esc))
+        );
         let a = key("A");
         assert_eq!(
             live_release_mode(&[(a, ReleaseMode::Mode0), (a, ReleaseMode::Mode2)]),
@@ -527,13 +613,22 @@ mod tests {
         assert_eq!(Sensitivity::new(41), None);
         assert_eq!(live_rt_sensitivity(&[]), Err(PendingError::Empty));
         let up = key("Up");
-        assert_eq!(live_rt_sensitivity(&[(up, s(5))]), Err(PendingError::NotAnalog(up)));
+        assert_eq!(
+            live_rt_sensitivity(&[(up, s(5))]),
+            Err(PendingError::NotAnalog(up))
+        );
     }
 
     #[test]
     fn rapid_tap_layouts() {
-        assert_eq!(live_rapid_tap_enable(true).to_vec(), [hex("386601"), vec![0; 61]].concat());
-        assert_eq!(live_rapid_tap_enable(false).to_vec(), [hex("386600"), vec![0; 61]].concat());
+        assert_eq!(
+            live_rapid_tap_enable(true).to_vec(),
+            [hex("386601"), vec![0; 61]].concat()
+        );
+        assert_eq!(
+            live_rapid_tap_enable(false).to_vec(),
+            [hex("386600"), vec![0; 61]].concat()
+        );
         let r = live_rapid_tap_pairs(&[pair("A", "D", 0, false), pair("W", "S", 3, true)]).unwrap();
         let expected = hex("386702 00040700 0000 011a1683 0000");
         assert_eq!(&r[..expected.len()], &expected[..]);
@@ -549,15 +644,24 @@ mod tests {
         assert_eq!(RapidTapMode::new(0x80), None);
         assert_eq!(RapidTapMode::new(0x7F).map(RapidTapMode::get), Some(0x7F));
         assert_eq!(live_rapid_tap_pairs(&[]), Err(PendingError::Empty));
-        assert_eq!(live_rapid_tap_pairs(&[pair("A", "A", 0, false)]), Err(PendingError::SameKey(key("A"))));
+        assert_eq!(
+            live_rapid_tap_pairs(&[pair("A", "A", 0, false)]),
+            Err(PendingError::SameKey(key("A")))
+        );
         assert_eq!(
             live_rapid_tap_pairs(&[pair("A", "D", 0, false), pair("D", "W", 0, false)]),
             Err(PendingError::Duplicate(key("D")))
         );
-        assert_eq!(live_rapid_tap_pairs(&[pair("A", "Up", 0, false)]), Err(PendingError::NotAnalog(key("Up"))));
+        assert_eq!(
+            live_rapid_tap_pairs(&[pair("A", "Up", 0, false)]),
+            Err(PendingError::NotAnalog(key("Up")))
+        );
         assert_eq!(
             live_rapid_tap_pairs(&analog_pairs(11, 0, false)),
-            Err(PendingError::TooMany { max: MAX_RAPID_TAP_PAIRS, got: 11 })
+            Err(PendingError::TooMany {
+                max: MAX_RAPID_TAP_PAIRS,
+                got: 11
+            })
         );
         assert!(!PendingError::Empty.to_string().is_empty());
     }

@@ -48,28 +48,45 @@ impl HidTransport {
     /// interface.
     pub(crate) fn open() -> Result<HidTransport> {
         let api = HidApi::new()?;
-        if api.device_list().any(|d| d.vendor_id() == VID && d.product_id() == PID_BOOTLOADER) {
+        if api
+            .device_list()
+            .any(|d| d.vendor_id() == VID && d.product_id() == PID_BOOTLOADER)
+        {
             return Err(Error::Bootloader);
         }
-        let ours: Vec<_> =
-            api.device_list().filter(|d| d.vendor_id() == VID && d.product_id() == PID).collect();
-        let Some(info) =
-            ours.iter().find(|d| d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE)
+        let ours: Vec<_> = api
+            .device_list()
+            .filter(|d| d.vendor_id() == VID && d.product_id() == PID)
+            .collect();
+        let Some(info) = ours
+            .iter()
+            .find(|d| d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE)
         else {
             let seen = ours
                 .iter()
                 .map(|d| {
-                    format!("if {} page {:04x} usage {:04x}", d.interface_number(), d.usage_page(), d.usage())
+                    format!(
+                        "if {} page {:04x} usage {:04x}",
+                        d.interface_number(),
+                        d.usage_page(),
+                        d.usage()
+                    )
                 })
                 .collect();
             return Err(Error::NotFound { seen });
         };
         if info.interface_number() != CONFIG_INTERFACE {
-            return Err(Error::WrongInterface { found: info.interface_number() });
+            return Err(Error::WrongInterface {
+                found: info.interface_number(),
+            });
         }
         let device = api.open_path(info.path())?;
         let trace = std::env::var_os("MDAPEX_TRACE").is_some_and(|v| v != "0");
-        Ok(HidTransport { device, trace, last: ExchangeStats::default() })
+        Ok(HidTransport {
+            device,
+            trace,
+            last: ExchangeStats::default(),
+        })
     }
 
     /// What the last [`Transport::exchange`] discarded and how long the reply read was.

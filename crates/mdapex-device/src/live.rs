@@ -14,9 +14,9 @@ use mdapex_proto::command::{self, Output};
 use mdapex_proto::flash::Slot;
 use mdapex_proto::profile::Profile;
 
-use crate::guard::{self, ProcessProbe};
 #[cfg(windows)]
 use crate::HidTransport;
+use crate::guard::{self, ProcessProbe};
 use crate::{Error, Keyboard, MockTransport, Result, Transport};
 
 /// Firmware versions the volatile commands were captured on.
@@ -65,8 +65,14 @@ impl LiveKeyboard<MockTransport> {
 fn after_send(command: &str, e: Error) -> Error {
     match e {
         // Refused by the allow-list or the gate before anything was written.
-        Error::Refused(_) | Error::SteelSeriesRunning(_) | Error::ProcessCheckFailed | Error::WriterStopped(_) => e,
-        cause => Error::MaybeSent { command: command.into(), cause: Box::new(cause) },
+        Error::Refused(_)
+        | Error::SteelSeriesRunning(_)
+        | Error::ProcessCheckFailed
+        | Error::WriterStopped(_) => e,
+        cause => Error::MaybeSent {
+            command: command.into(),
+            cause: Box::new(cause),
+        },
     }
 }
 
@@ -80,7 +86,13 @@ impl<T: Transport> LiveKeyboard<T> {
         if !SUPPORTED_FIRMWARE.contains(&firmware.as_str()) {
             return Err(Error::UnsupportedFirmware(firmware));
         }
-        Ok(LiveKeyboard { kb, probe, firmware, settle: true, stopped: None })
+        Ok(LiveKeyboard {
+            kb,
+            probe,
+            firmware,
+            settle: true,
+            stopped: None,
+        })
     }
 
     pub fn firmware(&self) -> &str {
@@ -128,11 +140,17 @@ impl<T: Transport> LiveKeyboard<T> {
     pub fn load_profile(&mut self, slot: Slot) -> Result<Output> {
         let image = self.kb.read_slot(slot)?;
         if let Err(e) = Profile::parse(&image) {
-            return Err(Error::InvalidSlot { index: slot.index(), reason: e.to_string() });
+            return Err(Error::InvalidSlot {
+                index: slot.index(),
+                reason: e.to_string(),
+            });
         }
         self.gate()?;
         let what = format!("b2 {:02x}", slot.index());
-        let reply = self.kb.exchange(&command::load_profile(slot)).map_err(|e| after_send(&what, e))?;
+        let reply = self
+            .kb
+            .exchange(&command::load_profile(slot))
+            .map_err(|e| after_send(&what, e))?;
         command::parse_load_profile(&reply).map_err(|e| after_send(&what, e.into()))?;
         self.pause(LOAD_SETTLE);
         Ok(reply)
@@ -144,7 +162,10 @@ impl<T: Transport> LiveKeyboard<T> {
     pub fn clear_volatile(&mut self) -> Result<Output> {
         self.gate()?;
         let what = "34 00";
-        let reply = self.kb.exchange(&command::set_volatile(false)).map_err(|e| after_send(what, e))?;
+        let reply = self
+            .kb
+            .exchange(&command::set_volatile(false))
+            .map_err(|e| after_send(what, e))?;
         command::parse_set_volatile(&reply).map_err(|e| after_send(what, e.into()))?;
         Ok(reply)
     }
@@ -155,13 +176,21 @@ impl<T: Transport> LiveKeyboard<T> {
     pub fn set_live_actuation(&mut self, table: &ActuationTable) -> Result<()> {
         self.gate()?;
         let what = "38 61 (live actuation)";
-        self.kb.set_feature(&command::live_actuation(table)).map_err(|e| after_send(what, e))?;
+        self.kb
+            .set_feature(&command::live_actuation(table))
+            .map_err(|e| after_send(what, e))?;
         self.pause(LIVE_SETTLE);
-        let fw = self.kb.firmware_version().map_err(|e| after_send(what, e))?;
+        let fw = self
+            .kb
+            .firmware_version()
+            .map_err(|e| after_send(what, e))?;
         if fw != self.firmware {
             return Err(after_send(
                 what,
-                Error::Hid(format!("firmware answered {fw:?} afterwards, {:?} before", self.firmware)),
+                Error::Hid(format!(
+                    "firmware answered {fw:?} afterwards, {:?} before",
+                    self.firmware
+                )),
             ));
         }
         Ok(())

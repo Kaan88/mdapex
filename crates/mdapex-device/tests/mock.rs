@@ -7,8 +7,8 @@ use mdapex_device::mock::Sent;
 use mdapex_device::{Error, Keyboard, LiveKeyboard, MockTransport, Pacing};
 use mdapex_proto::actuation::{ActuationTable, Level};
 use mdapex_proto::command::{READ_ONLY_COMMANDS, ReplyError};
-use mdapex_proto::keys::Key;
 use mdapex_proto::flash::Slot;
+use mdapex_proto::keys::Key;
 use mdapex_proto::profile::Profile;
 
 fn kb(t: MockTransport) -> Keyboard<MockTransport> {
@@ -59,7 +59,10 @@ fn a_few_strays_are_skipped_too_many_fail() {
     let mut t = k.into_transport();
     t.strays_after_next = vec![reply(&[0x34, 0]); 5];
     let mut k = kb(t);
-    assert!(matches!(k.layout(), Err(Error::StrayReplies { command: 0xF2, .. })));
+    assert!(matches!(
+        k.layout(),
+        Err(Error::StrayReplies { command: 0xF2, .. })
+    ));
 }
 
 #[test]
@@ -77,7 +80,10 @@ fn error_status_is_reported() {
     let mut t = MockTransport::synthetic();
     t.next_status = Some(0x40);
     let mut k = kb(t);
-    assert!(matches!(k.firmware_version(), Err(Error::Reply(ReplyError::Status { status: 0x40, .. }))));
+    assert!(matches!(
+        k.firmware_version(),
+        Err(Error::Reply(ReplyError::Status { status: 0x40, .. }))
+    ));
 }
 
 #[test]
@@ -200,11 +206,21 @@ fn gate_rechecks_before_every_command() {
             Some(vec!["SteelSeriesGGClient.exe".into()])
         }
     }
-    let mut k = LiveKeyboard::with_mock(kb(MockTransport::valid_profiles()), gg_after_first_check).unwrap();
-    assert!(matches!(k.clear_volatile(), Err(Error::SteelSeriesRunning(_))));
+    let mut k =
+        LiveKeyboard::with_mock(kb(MockTransport::valid_profiles()), gg_after_first_check).unwrap();
+    assert!(matches!(
+        k.clear_volatile(),
+        Err(Error::SteelSeriesRunning(_))
+    ));
     let table = ActuationTable::uniform(Level::new(18).unwrap());
-    assert!(matches!(k.set_live_actuation(&table), Err(Error::SteelSeriesRunning(_))));
-    assert!(matches!(k.load_profile(Slot::Slot1), Err(Error::SteelSeriesRunning(_))));
+    assert!(matches!(
+        k.set_live_actuation(&table),
+        Err(Error::SteelSeriesRunning(_))
+    ));
+    assert!(matches!(
+        k.load_profile(Slot::Slot1),
+        Err(Error::SteelSeriesRunning(_))
+    ));
     let t = k.into_keyboard().into_transport();
     let cmds = sent_commands(&t);
     assert!(cmds.iter().all(|c| [0x90, 0x83].contains(c)), "{cmds:02x?}");
@@ -228,18 +244,24 @@ fn volatile_error_status_is_reported_as_maybe_sent() {
     t.fail_command = Some((0x34, 2));
     let mut k = live(t);
     let e = k.clear_volatile().unwrap_err();
-    assert!(matches!(
-        e,
-        Error::MaybeSent { ref cause, .. }
-            if matches!(**cause, Error::Reply(ReplyError::Status { command: 0x34, status: 2 }))
-    ), "{e}");
+    assert!(
+        matches!(
+            e,
+            Error::MaybeSent { ref cause, .. }
+                if matches!(**cause, Error::Reply(ReplyError::Status { command: 0x34, status: 2 }))
+        ),
+        "{e}"
+    );
 }
 
 #[test]
 fn load_refuses_a_slot_that_is_not_a_profile() {
     // Synthetic slots have no valid CRC: the slot is read, nothing is loaded.
     let mut k = live(MockTransport::synthetic());
-    assert!(matches!(k.load_profile(Slot::Slot1), Err(Error::InvalidSlot { index: 1, .. })));
+    assert!(matches!(
+        k.load_profile(Slot::Slot1),
+        Err(Error::InvalidSlot { index: 1, .. })
+    ));
     let t = k.into_keyboard().into_transport();
     assert!(!sent_commands(&t).contains(&0xB2));
 }
@@ -262,8 +284,15 @@ fn load_reply_error_status_is_reported() {
     let mut t = MockTransport::valid_profiles();
     t.fail_command = Some((0xB2, 1));
     let mut k = live(t);
-    assert!(matches!(k.load_profile(Slot::Slot2), Err(Error::MaybeSent { .. })));
-    assert_eq!(k.reader().transport().active, 1, "a failed load changes nothing in the model");
+    assert!(matches!(
+        k.load_profile(Slot::Slot2),
+        Err(Error::MaybeSent { .. })
+    ));
+    assert_eq!(
+        k.reader().transport().active,
+        1,
+        "a failed load changes nothing in the model"
+    );
 }
 
 #[test]
@@ -280,7 +309,8 @@ fn dropped_load_reply_is_maybe_sent() {
 #[test]
 fn live_actuation_without_reply_is_followed_by_a_firmware_query() {
     let mut k = live(MockTransport::synthetic());
-    k.set_live_actuation(&ActuationTable::uniform(Level::new(18).unwrap())).unwrap();
+    k.set_live_actuation(&ActuationTable::uniform(Level::new(18).unwrap()))
+        .unwrap();
     let t = k.into_keyboard().into_transport();
     assert_eq!(sent_commands(&t), vec![0x90, 0x38, 0x90]);
     assert!(t.live_actuation.is_some());
@@ -295,12 +325,21 @@ fn live_actuation_then_reload_drops_the_live_change() {
     assert!(table.set(a, Level::new(20).unwrap()));
     k.set_live_actuation(&table).unwrap();
     let report = k.reader().transport().live_actuation.clone().unwrap();
-    assert_eq!(&report[..10], &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52, 0x05, 47, 42]);
-    assert_eq!(&k.load_profile(Slot::Slot1).unwrap()[..3], &[0xB2, 0x00, 0x01]);
+    assert_eq!(
+        &report[..10],
+        &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52, 0x05, 47, 42]
+    );
+    assert_eq!(
+        &k.load_profile(Slot::Slot1).unwrap()[..3],
+        &[0xB2, 0x00, 0x01]
+    );
     let t = k.into_keyboard().into_transport();
     assert!(t.live_actuation.is_none(), "B2 drops live changes");
     let cmds = sent_commands(&t);
-    assert!(cmds.iter().all(|c| [0x90, 0x83, 0x38, 0xB2].contains(c)), "{cmds:02x?}");
+    assert!(
+        cmds.iter().all(|c| [0x90, 0x83, 0x38, 0xB2].contains(c)),
+        "{cmds:02x?}"
+    );
 }
 
 #[test]
@@ -315,5 +354,8 @@ fn fixture_profiles_give_the_captured_live_report() {
     let mut table = ActuationTable::from_profile(&base).unwrap();
     table.set(Key::from_name("A").unwrap(), Level::new(20).unwrap());
     k.set_live_actuation(&table).unwrap();
-    assert_eq!(&k.reader().transport().live_actuation.as_ref().unwrap()[..7], &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52]);
+    assert_eq!(
+        &k.reader().transport().live_actuation.as_ref().unwrap()[..7],
+        &[0x38, 0x61, 0x44, 0x00, 0x04, 57, 52]
+    );
 }

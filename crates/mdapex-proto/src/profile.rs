@@ -28,7 +28,9 @@ pub const DEVICE_SCHEMA: u32 = 8;
 pub const FUNCTION_KEY: u8 = 0x51;
 
 /// One key's binding: a function and up to four codes.
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, Debug, PartialEq, Eq,
+)]
 #[repr(C)]
 pub struct Mapping {
     pub function: u8,
@@ -137,12 +139,20 @@ pub enum ParseErrorKind {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            ParseErrorKind::Length(n) => write!(f, "profile is {n} bytes, expected {PROFILE_LEN} or {IMAGE_LEN}"),
+            ParseErrorKind::Length(n) => write!(
+                f,
+                "profile is {n} bytes, expected {PROFILE_LEN} or {IMAGE_LEN}"
+            ),
             ParseErrorKind::Crc { stored, computed } => {
-                write!(f, "CRC mismatch: stored {stored:08x}, computed {computed:08x}")
+                write!(
+                    f,
+                    "CRC mismatch: stored {stored:08x}, computed {computed:08x}"
+                )
             }
             ParseErrorKind::Schema(s) => write!(f, "profile schema {s}, expected {SCHEMA}"),
-            ParseErrorKind::DeviceSchema(s) => write!(f, "device-profile schema {s}, expected {DEVICE_SCHEMA}"),
+            ParseErrorKind::DeviceSchema(s) => {
+                write!(f, "device-profile schema {s}, expected {DEVICE_SCHEMA}")
+            }
         }
     }
 }
@@ -166,7 +176,12 @@ impl Profile {
     /// Parse a profile from a slot image (12500 bytes) or the bare profile (12324 bytes).
     /// Checks length, CRC and both schema numbers.
     pub fn parse(data: &[u8]) -> Result<Profile, ParseError> {
-        let fail = |kind| Err(ParseError { kind, bytes: data.to_vec() });
+        let fail = |kind| {
+            Err(ParseError {
+                kind,
+                bytes: data.to_vec(),
+            })
+        };
         if data.len() != PROFILE_LEN && data.len() != IMAGE_LEN {
             return fail(ParseErrorKind::Length(data.len()));
         }
@@ -262,11 +277,19 @@ pub enum EditError {
 impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EditError::Name(n) => write!(f, "profile name {n:?}: use 1 to 23 printable ASCII characters"),
+            EditError::Name(n) => write!(
+                f,
+                "profile name {n:?}: use 1 to 23 printable ASCII characters"
+            ),
             EditError::FixedKey(k) => write!(f, "{} cannot be remapped with this tool", k.name()),
             EditError::NotAnalog(k) => write!(f, "{} has no adjustable actuation", k.name()),
-            EditError::KeyCode(c) => write!(f, "key code {c:02x} is not a keyboard key code (04..e7)"),
-            EditError::MetaLayer => write!(f, "editing the meta layer is not supported yet (unconfirmed by capture)"),
+            EditError::KeyCode(c) => {
+                write!(f, "key code {c:02x} is not a keyboard key code (04..e7)")
+            }
+            EditError::MetaLayer => write!(
+                f,
+                "editing the meta layer is not supported yet (unconfirmed by capture)"
+            ),
         }
     }
 }
@@ -322,7 +345,10 @@ impl Profile {
         if !key_code_ok(code) {
             return Err(EditError::KeyCode(code));
         }
-        self.view_mut().button_mappings[key.index()] = Mapping { function: FUNCTION_KEY, key_codes: [code, 0, 0, 0] };
+        self.view_mut().button_mappings[key.index()] = Mapping {
+            function: FUNCTION_KEY,
+            key_codes: [code, 0, 0, 0],
+        };
         self.seal();
         Ok(())
     }
@@ -344,6 +370,8 @@ impl Profile {
 
 impl fmt::Debug for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Profile").field("name", &self.name()).finish_non_exhaustive()
+        f.debug_struct("Profile")
+            .field("name", &self.name())
+            .finish_non_exhaustive()
     }
 }

@@ -622,7 +622,9 @@ pub(crate) mod tests {
         let mut s = AppState::new();
         s.apply(DeviceResult::Started);
         s.apply(DeviceResult::Info(Ok(info())));
-        s.apply(DeviceResult::Failed("the read failed unexpectedly (boom)".into()));
+        s.apply(DeviceResult::Failed(
+            "the read failed unexpectedly (boom)".into(),
+        ));
         s.apply(DeviceResult::Finished);
         assert!(s.can_read());
         assert_eq!(
@@ -636,7 +638,10 @@ pub(crate) mod tests {
         let mut s = AppState::new();
         let first = s.new_thread();
         assert!(!s.watching());
-        assert!(!s.no_answer(), "a watchdog after the read ended changes nothing");
+        assert!(
+            !s.no_answer(),
+            "a watchdog after the read ended changes nothing"
+        );
         assert_eq!(s.error, None);
         assert!(s.begin_read());
         assert!(s.watching());
@@ -647,18 +652,32 @@ pub(crate) mod tests {
         assert!(s.no_answer());
         assert!(!s.watching());
         assert!(s.can_read());
-        assert!(s.status_line().ends_with("Error: the keyboard did not answer"), "{}", s.status_line());
+        assert!(
+            s.status_line()
+                .ends_with("Error: the keyboard did not answer"),
+            "{}",
+            s.status_line()
+        );
         assert_eq!(s.slot_line(Slot::Slot0), "Slot 0: not read");
         // The window replaces the thread; the stuck one's late results are dropped.
         let second = s.new_thread();
         assert_ne!(first, second);
-        assert!(!s.apply_from(first, DeviceResult::Slot { slot: Slot::Slot0, image: Ok(valid_image("late")) }));
+        assert!(!s.apply_from(
+            first,
+            DeviceResult::Slot {
+                slot: Slot::Slot0,
+                image: Ok(valid_image("late"))
+            }
+        ));
         assert!(!s.apply_from(first, DeviceResult::Finished));
         assert_eq!(s.slots[0], SlotState::Unread);
         assert!(s.status_line().contains("did not answer"));
         // A new read on the new thread works and clears the error.
         assert!(s.begin_read());
-        assert!(!s.apply_from(first, DeviceResult::Finished), "a stale Finished does not end it");
+        assert!(
+            !s.apply_from(first, DeviceResult::Finished),
+            "a stale Finished does not end it"
+        );
         assert!(s.watching());
         assert!(s.apply_from(second, DeviceResult::Started));
         assert_eq!(s.error, None);

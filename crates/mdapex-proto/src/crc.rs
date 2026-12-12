@@ -13,7 +13,11 @@ pub fn stm32_crc(data: &[u8]) -> Option<u32> {
     for word in words {
         crc ^= u32::from_le_bytes(*word);
         for _ in 0..32 {
-            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
         }
     }
     Some(crc)

@@ -27,8 +27,8 @@
 
 use mdapex_proto::edit::{Change, Edit, preflight};
 use mdapex_proto::flash::{CHUNK_LEN, Slot, chunk_offsets};
-use mdapex_proto::profile::PROFILE_LEN;
 use mdapex_proto::flash_write::{self, ERASE_TIMEOUT_MS};
+use mdapex_proto::profile::PROFILE_LEN;
 use mdapex_proto::profile::Profile;
 
 use crate::backup::{Backup, DeviceInfo};
@@ -91,14 +91,23 @@ impl<T: Transport> FlashWriter<T> {
     ) -> Result<Self> {
         live.gate()?;
         let kb = live.reader();
-        let device = DeviceInfo { firmware: kb.firmware_version()?, layout: kb.layout()?, region: kb.region()? };
+        let device = DeviceInfo {
+            firmware: kb.firmware_version()?,
+            layout: kb.layout()?,
+            region: kb.region()?,
+        };
         let mut images: [Vec<u8>; 5] = Default::default();
         for (slot, image) in Slot::ALL.iter().zip(images.iter_mut()) {
             *image = kb.read_slot(*slot)?;
         }
         let expected = images.clone();
         let backup = Backup::create(backup_dir, images, &device, created, tool)?;
-        Ok(FlashWriter { live, backup, active, expected })
+        Ok(FlashWriter {
+            live,
+            backup,
+            active,
+            expected,
+        })
     }
 
     pub fn backup(&self) -> &Backup {
@@ -133,15 +142,18 @@ impl<T: Transport> FlashWriter<T> {
         if current != self.expected[index as usize] {
             return Err(Error::SlotChanged { index });
         }
-        let base =
-            Profile::parse(&current).map_err(|e| Error::InvalidSlot { index, reason: e.to_string() })?;
+        let base = Profile::parse(&current).map_err(|e| Error::InvalidSlot {
+            index,
+            reason: e.to_string(),
+        })?;
         // The written image ends in `FF` padding (as GG writes it). If the slot's padding holds
         // anything else, the write would change bytes no edit owns: refuse.
         if current[PROFILE_LEN..].iter().any(|&b| b != 0xFF) {
             let reason = "the padding after the profile is not all FF".to_string();
             return Err(Error::InvalidSlot { index, reason });
         }
-        let changes = preflight(&base, new.as_bytes(), edits).map_err(|e| Error::Preflight(e.to_string()))?;
+        let changes =
+            preflight(&base, new.as_bytes(), edits).map_err(|e| Error::Preflight(e.to_string()))?;
         self.backup.verify_slot(slot)?;
         let image = new.to_image();
 
@@ -153,13 +165,24 @@ impl<T: Transport> FlashWriter<T> {
                     // From here on the slot holds the new profile: a failure of the follow-up
                     // must say so, not read as "refused" or "nothing was written".
                     let follow_up = |step: &'static str| {
-                        move |e: Error| Error::WrittenFollowUpFailed { index, step, cause: Box::new(e) }
+                        move |e: Error| Error::WrittenFollowUpFailed {
+                            index,
+                            step,
+                            cause: Box::new(e),
+                        }
                     };
                     if slot == self.active {
-                        self.live.load_profile(slot).map_err(follow_up("loading it (B2)"))?;
+                        self.live
+                            .load_profile(slot)
+                            .map_err(follow_up("loading it (B2)"))?;
                     }
-                    self.live.clear_volatile().map_err(follow_up("clearing the volatile flag (34 00)"))?;
-                    return Ok(Written { changes, attempts: attempt });
+                    self.live
+                        .clear_volatile()
+                        .map_err(follow_up("clearing the volatile flag (34 00)"))?;
+                    return Ok(Written {
+                        changes,
+                        attempts: attempt,
+                    });
                 }
                 // Nothing was sent on the first try: the slot is as it was, nothing to recover.
                 Err(Fail::NotSent(e)) if attempt == 1 => return Err(e),
@@ -170,14 +193,24 @@ impl<T: Transport> FlashWriter<T> {
         let backup_dir = self.backup.dir().to_path_buf();
         let restore = self.backup.image(slot).to_vec();
         // The restore skips the SteelSeries gate: an erased slot is worse than a clash with GG.
-        let restored = (0..RESTORE_ATTEMPTS).any(|_| self.write_image(slot, &restore, false).is_ok());
+        let restored =
+            (0..RESTORE_ATTEMPTS).any(|_| self.write_image(slot, &restore, false).is_ok());
         if restored {
             self.expected[index as usize] = restore;
         }
         let err = if restored {
-            Error::WriteFailedRestored { index, attempts: ATTEMPTS, backup: backup_dir, cause }
+            Error::WriteFailedRestored {
+                index,
+                attempts: ATTEMPTS,
+                backup: backup_dir,
+                cause,
+            }
         } else {
-            Error::WriteFailedUnrestored { index, backup: backup_dir, cause }
+            Error::WriteFailedUnrestored {
+                index,
+                backup: backup_dir,
+                cause,
+            }
         };
         self.live.stop(err.to_string());
         Err(err)
@@ -185,7 +218,12 @@ impl<T: Transport> FlashWriter<T> {
 
     /// Erase (waiting up to [`ERASE_TIMEOUT_MS`]), 25 chunks, validate, read back. With `gated`,
     /// the SteelSeries gate runs first.
-    fn write_image(&mut self, slot: Slot, image: &[u8], gated: bool) -> std::result::Result<(), Fail> {
+    fn write_image(
+        &mut self,
+        slot: Slot,
+        image: &[u8],
+        gated: bool,
+    ) -> std::result::Result<(), Fail> {
         if gated {
             self.live.gate().map_err(Fail::NotSent)?;
         }
@@ -203,10 +241,14 @@ impl<T: Transport> FlashWriter<T> {
                 .expect("offsets come from chunk_offsets");
             kb.set_feature(&report).map_err(sent)?;
         }
-        let reply = kb.exchange(&flash_write::validate_profile(slot)).map_err(sent)?;
+        let reply = kb
+            .exchange(&flash_write::validate_profile(slot))
+            .map_err(sent)?;
         flash_write::parse_validate(&reply).map_err(|e| sent(e.into()))?;
         if kb.read_slot(slot).map_err(sent)? != image {
-            return Err(Fail::Sent(Error::ReadBack { index: slot.index() }));
+            return Err(Fail::Sent(Error::ReadBack {
+                index: slot.index(),
+            }));
         }
         Ok(())
     }

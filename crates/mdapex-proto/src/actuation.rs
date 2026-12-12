@@ -7,10 +7,46 @@ use crate::profile::Profile;
 
 /// `(l, h)` threshold pairs for levels 1..=40, in order.
 const PAIRS: [(u8, u8); 40] = [
-    (5, 5), (4, 5), (5, 6), (6, 8), (8, 10), (10, 12), (12, 14), (14, 16), (16, 18), (18, 21),
-    (21, 24), (24, 27), (27, 30), (29, 33), (33, 36), (36, 39), (40, 43), (42, 47), (47, 52), (52, 57),
-    (57, 62), (62, 68), (68, 74), (74, 81), (81, 88), (87, 95), (95, 104), (104, 114), (114, 124), (123, 134),
-    (134, 147), (147, 161), (161, 175), (174, 189), (189, 197), (197, 206), (206, 215), (215, 224), (217, 224), (219, 224),
+    (5, 5),
+    (4, 5),
+    (5, 6),
+    (6, 8),
+    (8, 10),
+    (10, 12),
+    (12, 14),
+    (14, 16),
+    (16, 18),
+    (18, 21),
+    (21, 24),
+    (24, 27),
+    (27, 30),
+    (29, 33),
+    (33, 36),
+    (36, 39),
+    (40, 43),
+    (42, 47),
+    (47, 52),
+    (52, 57),
+    (57, 62),
+    (62, 68),
+    (68, 74),
+    (74, 81),
+    (81, 88),
+    (87, 95),
+    (95, 104),
+    (104, 114),
+    (114, 124),
+    (123, 134),
+    (134, 147),
+    (147, 161),
+    (161, 175),
+    (174, 189),
+    (189, 197),
+    (197, 206),
+    (206, 215),
+    (215, 224),
+    (217, 224),
+    (219, 224),
 ];
 
 /// An actuation depth, level 1..=40 (0.1 mm .. 4.0 mm).
@@ -48,7 +84,10 @@ impl Level {
             (46, 50) => return Some(Level(18)),
             other => other,
         };
-        PAIRS.iter().position(|&p| p == (l, h)).map(|i| Level(i as u8 + 1))
+        PAIRS
+            .iter()
+            .position(|&p| p == (l, h))
+            .map(|i| Level(i as u8 + 1))
     }
 }
 
@@ -64,7 +103,9 @@ pub struct ActuationTable {
 impl ActuationTable {
     /// Every analog key at the same level.
     pub fn uniform(level: Level) -> ActuationTable {
-        ActuationTable { levels: [level; NUM_ANALOG_KEYS] }
+        ActuationTable {
+            levels: [level; NUM_ANALOG_KEYS],
+        }
     }
 
     /// The levels stored in a profile. Fails with the first key whose stored thresholds match
@@ -82,7 +123,9 @@ impl ActuationTable {
         if !key.is_analog() {
             return None;
         }
-        analog_hids_sorted().iter().position(|&h| h == key.default_hid())
+        analog_hids_sorted()
+            .iter()
+            .position(|&h| h == key.default_hid())
     }
 
     /// Level of an analog key; `None` for other keys.
@@ -103,10 +146,13 @@ impl ActuationTable {
 
     /// `(hid, h, l)` per key, in report order.
     pub fn triples(&self) -> impl Iterator<Item = (u8, u8, u8)> + '_ {
-        analog_hids_sorted().into_iter().zip(self.levels).map(|(hid, lv)| {
-            let (h, l) = lv.thresholds();
-            (hid, h, l)
-        })
+        analog_hids_sorted()
+            .into_iter()
+            .zip(self.levels)
+            .map(|(hid, lv)| {
+                let (h, l) = lv.thresholds();
+                (hid, h, l)
+            })
     }
 }
 

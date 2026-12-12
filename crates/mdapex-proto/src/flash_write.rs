@@ -63,10 +63,16 @@ pub fn validate_profile(slot: Slot) -> Output {
 
 fn check(reply: &Output, command: u8) -> Result<(), ReplyError> {
     if reply[0] != command {
-        return Err(ReplyError::WrongCommand { expected: command, got: reply[0] });
+        return Err(ReplyError::WrongCommand {
+            expected: command,
+            got: reply[0],
+        });
     }
     if reply[1] != 0 {
-        return Err(ReplyError::Status { command, status: reply[1] });
+        return Err(ReplyError::Status {
+            command,
+            status: reply[1],
+        });
     }
     Ok(())
 }
@@ -87,12 +93,18 @@ pub fn parse_validate(reply: &Output) -> Result<(u8, u8), ReplyError> {
 /// [`crate::command::validate_output`], which refuses these.
 pub fn validate_output(r: &Output) -> Result<(), String> {
     let (ok, end) = match r[0] {
-        CMD_ERASE => (r[1] == PROFILE_FS && Slot::ALL.iter().any(|s| s.file_id() == r[2]), 3),
+        CMD_ERASE => (
+            r[1] == PROFILE_FS && Slot::ALL.iter().any(|s| s.file_id() == r[2]),
+            3,
+        ),
         CMD_VALIDATE => (r[1] <= 4, 2),
         _ => (false, 0),
     };
     if !ok || r[end..].iter().any(|&b| b != 0) {
-        return Err(format!("output report {:02x?} is not a profile-slot write command", &r[..4]));
+        return Err(format!(
+            "output report {:02x?} is not a profile-slot write command",
+            &r[..4]
+        ));
     }
     Ok(())
 }
@@ -109,7 +121,10 @@ pub fn validate_feature(r: &Feature) -> Result<(), String> {
         && offset + CHUNK_LEN <= IMAGE_LEN
         && r[9 + CHUNK_LEN..].iter().all(|&b| b == 0);
     if !ok {
-        return Err(format!("feature report {:02x?} is not a profile-slot chunk write", &r[..9]));
+        return Err(format!(
+            "feature report {:02x?} is not a profile-slot chunk write",
+            &r[..9]
+        ));
     }
     Ok(())
 }
@@ -121,7 +136,10 @@ mod tests {
     use crate::flash::chunk_offsets;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -134,7 +152,10 @@ mod tests {
         assert_eq!(&c[..9], &hex("030181f401f4010000")[..]);
         assert_eq!(&c[9..509], &data[..]);
         assert!(c[509..].iter().all(|&b| b == 0));
-        assert_eq!(&write_chunk(Slot::Slot1, 12000, &data).unwrap()[..9], &hex("030181f401e02e0000")[..]);
+        assert_eq!(
+            &write_chunk(Slot::Slot1, 12000, &data).unwrap()[..9],
+            &hex("030181f401e02e0000")[..]
+        );
     }
 
     #[test]
@@ -170,7 +191,9 @@ mod tests {
 
     #[test]
     fn mock_checks_refuse_the_firmware_file_and_junk() {
-        for bad in ["020102", "020180ff", "020185", "0201", "b105", "b101ff", "75", "030181"] {
+        for bad in [
+            "020102", "020180ff", "020185", "0201", "b105", "b101ff", "75", "030181",
+        ] {
             assert!(validate_output(&output(&hex(bad))).is_err(), "{bad}");
         }
         let data = [0u8; CHUNK_LEN];
@@ -188,7 +211,13 @@ mod tests {
     #[test]
     fn replies() {
         assert_eq!(parse_erase(&output(&hex("0200"))), Ok(()));
-        assert_eq!(parse_erase(&output(&hex("0201"))), Err(ReplyError::Status { command: 2, status: 1 }));
+        assert_eq!(
+            parse_erase(&output(&hex("0201"))),
+            Err(ReplyError::Status {
+                command: 2,
+                status: 1
+            })
+        );
         assert_eq!(parse_validate(&output(&hex("b1000101"))), Ok((1, 1)));
         assert!(parse_validate(&output(&hex("b2000101"))).is_err());
     }

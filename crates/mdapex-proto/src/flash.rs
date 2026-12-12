@@ -25,7 +25,13 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 5] = [Slot::Slot0, Slot::Slot1, Slot::Slot2, Slot::Slot3, Slot::Slot4];
+    pub const ALL: [Slot; 5] = [
+        Slot::Slot0,
+        Slot::Slot1,
+        Slot::Slot2,
+        Slot::Slot3,
+        Slot::Slot4,
+    ];
 
     /// Slot for a profile index 0..=4.
     pub fn from_index(index: u8) -> Option<Slot> {

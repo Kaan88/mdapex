@@ -9,8 +9,13 @@ use crate::Result;
 
 fn default_dir() -> Result<PathBuf> {
     // An empty APPDATA would silently turn this into a path relative to the current folder.
-    let base = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).ok_or("APPDATA is not set; pass --out")?;
-    Ok(PathBuf::from(base).join("mdapex").join("backups").join(crate::time::now_stamp()))
+    let base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or("APPDATA is not set; pass --out")?;
+    Ok(PathBuf::from(base)
+        .join("mdapex")
+        .join("backups")
+        .join(crate::time::now_stamp()))
 }
 
 pub fn run(out: Option<PathBuf>) -> Result<()> {
@@ -23,7 +28,11 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     }
 
     let mut kb = crate::open()?;
-    let device = DeviceInfo { firmware: kb.firmware_version()?, layout: kb.layout()?, region: kb.region()? };
+    let device = DeviceInfo {
+        firmware: kb.firmware_version()?,
+        layout: kb.layout()?,
+        region: kb.region()?,
+    };
     let mut images: [Vec<u8>; 5] = Default::default();
     for (slot, image) in Slot::ALL.iter().zip(images.iter_mut()) {
         eprint!("reading slot {} ...", slot.index());
@@ -60,6 +69,12 @@ pub fn verify(dir: &Path) -> Result<()> {
     let backup = Backup::load(dir)?;
     let info = backup.info();
     println!("written by {}  created {}", info.tool, info.created);
-    println!("firmware {}  layout {}  region {}", info.device.firmware, info.device.layout, info.device.region);
-    report(&backup, "the files match the manifest, but restoring them would not give a valid profile")
+    println!(
+        "firmware {}  layout {}  region {}",
+        info.device.firmware, info.device.layout, info.device.region
+    );
+    report(
+        &backup,
+        "the files match the manifest, but restoring them would not give a valid profile",
+    )
 }

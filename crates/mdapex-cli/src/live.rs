@@ -46,7 +46,10 @@ fn slot(n: u8) -> Slot {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// "2.0" -> level 20. Exact tenths only.
@@ -57,13 +60,19 @@ fn parse_mm(s: &str) -> Result<Level> {
         && frac.len() == 1
         && int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit());
     let level = ok.then(|| int.parse::<u8>().unwrap() * 10 + frac.parse::<u8>().unwrap());
-    level.and_then(Level::new).ok_or_else(|| format!("--mm {s:?}: expected 0.1 to 4.0 in steps of 0.1").into())
+    level
+        .and_then(Level::new)
+        .ok_or_else(|| format!("--mm {s:?}: expected 0.1 to 4.0 in steps of 0.1").into())
 }
 
 fn analog_key(name: &str) -> Result<Key> {
     let key = Key::from_name(name).ok_or_else(|| format!("unknown key {name:?}"))?;
     if !key.is_analog() {
-        return Err(format!("{} is not an analog key; its actuation cannot be changed", key.name()).into());
+        return Err(format!(
+            "{} is not an analog key; its actuation cannot be changed",
+            key.name()
+        )
+        .into());
     }
     Ok(key)
 }
@@ -72,7 +81,10 @@ fn analog_key(name: &str) -> Result<Key> {
 /// level; notes keys whose stored (legacy) pair will be sent in its table form.
 fn plan_actuation(n: u8, base: &Profile, key: Key, level: Level) -> Result<ActuationTable> {
     let mut t = ActuationTable::from_profile(base).map_err(|k| {
-        format!("slot {n} holds thresholds for {} that match no known level; refusing", k.name())
+        format!(
+            "slot {n} holds thresholds for {} that match no known level; refusing",
+            k.name()
+        )
     })?;
     let d = &base.view().device;
     for k in Key::all().filter(|k| k.is_analog() && *k != key) {
@@ -101,7 +113,10 @@ fn plan_actuation(n: u8, base: &Profile, key: Key, level: Level) -> Result<Actua
     Ok(t)
 }
 
-fn read_profile(kb: &mut mdapex_device::Keyboard<impl mdapex_device::Transport>, n: u8) -> Result<Profile> {
+fn read_profile(
+    kb: &mut mdapex_device::Keyboard<impl mdapex_device::Transport>,
+    n: u8,
+) -> Result<Profile> {
     Ok(Profile::parse(&kb.read_slot(slot(n))?)?)
 }
 
@@ -110,7 +125,10 @@ pub fn run(write: bool, action: Action) -> Result<()> {
         return dry_run(action);
     }
     let mut kb = crate::open_live()?;
-    eprintln!("firmware {} (supported); no SteelSeries process running", kb.firmware());
+    eprintln!(
+        "firmware {} (supported); no SteelSeries process running",
+        kb.firmware()
+    );
     match action {
         Action::Reload { active_slot: n } => {
             let name = read_profile(kb.reader(), n)?.name();
@@ -118,21 +136,30 @@ pub fn run(write: bool, action: Action) -> Result<()> {
             let reply = kb.load_profile(slot(n))?;
             println!("sent b2 {n:02x}; reply {}", hex(&reply[..8]));
             if reply[2] != n {
-                eprintln!("note: reply byte 2 is {:02x}, not the slot index {n:02x}", reply[2]);
+                eprintln!(
+                    "note: reply byte 2 is {:02x}, not the slot index {n:02x}",
+                    reply[2]
+                );
             }
         }
         Action::VolatileOff => {
             let reply = kb.clear_volatile()?;
             println!("sent 34 00; reply {}", hex(&reply[..8]));
         }
-        Action::Actuation { active_slot: n, key, mm } => {
+        Action::Actuation {
+            active_slot: n,
+            key,
+            mm,
+        } => {
             let key = analog_key(&key)?;
             let level = parse_mm(&mm)?;
             let base = read_profile(kb.reader(), n)?;
             let table = plan_actuation(n, &base, key, level)?;
             kb.set_live_actuation(&table)?;
             println!("sent 38 61 (no reply by design); keyboard still answers 90");
-            println!("RAM only: `mdapex live --write reload --active-slot {n}` restores the stored depths");
+            println!(
+                "RAM only: `mdapex live --write reload --active-slot {n}` restores the stored depths"
+            );
         }
     }
     Ok(())
@@ -143,12 +170,22 @@ fn dry_run(action: Action) -> Result<()> {
     match action {
         Action::Reload { active_slot: n } => {
             let name = read_profile(&mut crate::open()?, n)?.name();
-            println!("would reload slot {n} {name:?}: send (output) {}", hex(&command::load_profile(slot(n))[..4]));
+            println!(
+                "would reload slot {n} {name:?}: send (output) {}",
+                hex(&command::load_profile(slot(n))[..4])
+            );
         }
         Action::VolatileOff => {
-            println!("would send (output) {}", hex(&command::set_volatile(false)[..4]));
+            println!(
+                "would send (output) {}",
+                hex(&command::set_volatile(false)[..4])
+            );
         }
-        Action::Actuation { active_slot: n, key, mm } => {
+        Action::Actuation {
+            active_slot: n,
+            key,
+            mm,
+        } => {
             let key = analog_key(&key)?;
             let level = parse_mm(&mm)?;
             let base = read_profile(&mut crate::open()?, n)?;

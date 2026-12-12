@@ -32,7 +32,12 @@ pub fn input_payload(buf: &[u8], n: usize) -> Result<Output> {
     let data = match n {
         OUTPUT_LEN => &buf[..OUTPUT_LEN],
         m if m == OUTPUT_LEN + 1 && buf[0] == 0 => &buf[1..=OUTPUT_LEN],
-        _ => return Err(Error::ReportSize { expected: OUTPUT_LEN, got: n }),
+        _ => {
+            return Err(Error::ReportSize {
+                expected: OUTPUT_LEN,
+                got: n,
+            });
+        }
     };
     let mut out = [0u8; OUTPUT_LEN];
     out.copy_from_slice(data);
@@ -43,7 +48,10 @@ pub fn input_payload(buf: &[u8], n: usize) -> Result<Output> {
 /// the report ID (0) and the count includes it, so the data is `buf[1..645]`.
 pub fn feature_payload(buf: &[u8], n: usize) -> Result<Feature> {
     if n != FEATURE_LEN + 1 || buf[0] != 0 {
-        return Err(Error::ReportSize { expected: FEATURE_LEN + 1, got: n });
+        return Err(Error::ReportSize {
+            expected: FEATURE_LEN + 1,
+            got: n,
+        });
     }
     let mut out = [0u8; FEATURE_LEN];
     out.copy_from_slice(&buf[1..=FEATURE_LEN]);
@@ -117,9 +125,14 @@ pub(crate) fn exchange_raw(
         if n == 0 {
             break;
         }
-        stats.drained.push(input_payload(&buf, n).map(|p| p[0]).unwrap_or(0));
+        stats
+            .drained
+            .push(input_payload(&buf, n).map(|p| p[0]).unwrap_or(0));
         if stats.drained.len() > MAX_DRAIN {
-            return Err(Error::StrayReplies { command, strays: stats.drained.clone() });
+            return Err(Error::StrayReplies {
+                command,
+                strays: stats.drained.clone(),
+            });
         }
     }
     let mut report = [0u8; OUTPUT_LEN + 1];
@@ -142,7 +155,10 @@ pub(crate) fn exchange_raw(
         }
         stats.strays.push(reply[0]);
         if stats.strays.len() > MAX_STRAYS {
-            return Err(Error::StrayReplies { command, strays: stats.strays.clone() });
+            return Err(Error::StrayReplies {
+                command,
+                strays: stats.strays.clone(),
+            });
         }
     }
 }

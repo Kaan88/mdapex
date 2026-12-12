@@ -11,13 +11,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use mdapex_device::{Keyboard, LiveKeyboard};
-#[cfg(windows)]
-use mdapex_device::{HidTransport, guard};
 /// Off Windows no keyboard is ever opened: [`open`] and [`open_live`] fail first. The mock only
 /// fills the type parameter.
 #[cfg(not(windows))]
 use mdapex_device::MockTransport as HidTransport;
+#[cfg(windows)]
+use mdapex_device::{HidTransport, guard};
+use mdapex_device::{Keyboard, LiveKeyboard};
 
 #[derive(Parser)]
 #[command(

@@ -133,8 +133,9 @@ fn guarded(wake: &impl Fn(DeviceResult) -> bool, f: impl FnOnce() -> bool) -> bo
                 .copied()
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("unknown cause");
-            wake(DeviceResult::Failed(format!("the read failed unexpectedly ({what})")))
-                && wake(DeviceResult::Finished)
+            wake(DeviceResult::Failed(format!(
+                "the read failed unexpectedly ({what})"
+            ))) && wake(DeviceResult::Finished)
         }
     }
 }
@@ -245,7 +246,10 @@ mod hid {
         impl Drop for Kept {
             fn drop(&mut self) {
                 if let Some(k) = self.keyboard.take() {
-                    self.closed.lock().unwrap().extend_from_slice(k.into_transport().sent());
+                    self.closed
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(k.into_transport().sent());
                 }
             }
         }
@@ -281,7 +285,10 @@ mod hid {
             let results = collect(|w| read_all(&mut Mock(sent.clone()), w));
             assert_eq!(results.len(), 8);
             let sent = sent.lock().unwrap();
-            assert!(!sent.is_empty(), "the keyboard was closed at the end of the read");
+            assert!(
+                !sent.is_empty(),
+                "the keyboard was closed at the end of the read"
+            );
             for s in sent.iter() {
                 match s {
                     Sent::Output(r) => assert!(READ_ONLY_COMMANDS.contains(&r[0]), "{r:?}"),
@@ -450,7 +457,10 @@ pub(crate) mod tests {
             .filter(|l| ["open", "close", "finished"].contains(&l.as_str()))
             .map(String::as_str)
             .collect();
-        assert_eq!(ends, ["open", "close", "finished", "open", "close", "finished"]);
+        assert_eq!(
+            ends,
+            ["open", "close", "finished", "open", "close", "finished"]
+        );
     }
 
     #[test]
@@ -477,7 +487,10 @@ pub(crate) mod tests {
         let r = collect(|w| read_all(&mut b, w));
         // Started, Info, slots 0..=2, Finished.
         assert_eq!(r.len(), 6);
-        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("close"));
+        assert_eq!(
+            log.lock().unwrap().last().map(String::as_str),
+            Some("close")
+        );
         let s = apply_all(r);
         assert!(matches!(s.slots[2], SlotState::ReadFailed(_)));
         assert_eq!(s.slots[3], SlotState::Unread);
@@ -532,14 +545,22 @@ pub(crate) mod tests {
             matches!(&r[r.len() - 2], DeviceResult::Failed(e) if e.contains("fake keyboard fell over")),
             "{r:?}"
         );
-        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("close"), "unwinding closed it");
+        assert_eq!(
+            log.lock().unwrap().last().map(String::as_str),
+            Some("close"),
+            "unwinding closed it"
+        );
         let mut s = AppState::new();
         assert!(s.begin_read());
         for x in r {
             s.apply(x);
         }
         assert!(s.can_read());
-        assert!(s.status_line().contains("failed unexpectedly"), "{}", s.status_line());
+        assert!(
+            s.status_line().contains("failed unexpectedly"),
+            "{}",
+            s.status_line()
+        );
         // The next read works.
         assert_eq!(collect(|w| guarded(&w, || read_all(&mut b, w))).len(), 8);
     }
@@ -555,7 +576,9 @@ pub(crate) mod tests {
             assert!(t.request(Request::ReadAll));
             let mut n = 0;
             loop {
-                let r = rx.recv_timeout(Duration::from_secs(5)).expect("a result within 5 s");
+                let r = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("a result within 5 s");
                 n += 1;
                 if r == DeviceResult::Finished {
                     break;
@@ -614,15 +637,27 @@ pub(crate) mod tests {
         let held = gate.lock().unwrap();
         let log = Log::default();
         let (tx, rx) = mpsc::channel();
-        let t = DeviceThread::spawn(Stuck(gate.clone(), log.clone()), move |r| tx.send(r).is_ok()).unwrap();
+        let t = DeviceThread::spawn(Stuck(gate.clone(), log.clone()), move |r| {
+            tx.send(r).is_ok()
+        })
+        .unwrap();
         assert!(t.request(Request::ReadAll));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(DeviceResult::Started));
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(DeviceResult::Info(Ok(_)))));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(DeviceResult::Started)
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(DeviceResult::Info(Ok(_)))
+        ));
         // The window gives up on it, then the stuck call returns.
         drop(t);
         drop(held);
         // Nothing more arrives, no other slot is read, and the thread ends (dropping the sender).
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
         assert_eq!(*log.lock().unwrap(), ["83 0"]);
     }
 }

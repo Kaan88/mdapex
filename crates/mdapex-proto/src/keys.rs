@@ -31,7 +31,10 @@ pub const NUM_ANALOG_KEYS: usize = 68;
 /// actuation report (`38 61`). GG's `device-analog-hid-codes` builds the same list (non-zero
 /// HIDs of the first 70 indices, sorted), and the captured reports follow it.
 pub fn analog_hids_sorted() -> [u8; NUM_ANALOG_KEYS] {
-    let mut v: Vec<u8> = Key::all().filter(|k| k.is_analog()).map(Key::default_hid).collect();
+    let mut v: Vec<u8> = Key::all()
+        .filter(|k| k.is_analog())
+        .map(Key::default_hid)
+        .collect();
     v.sort_unstable();
     v.try_into().expect("68 analog keys, checked by a test")
 }
@@ -51,13 +54,17 @@ impl Key {
         if hid == 0 {
             return None;
         }
-        INDEX_TO_HID.iter().position(|&h| h == hid).map(|i| Key(i as u8))
+        INDEX_TO_HID
+            .iter()
+            .position(|&h| h == hid)
+            .map(|i| Key(i as u8))
     }
 
     /// The key with this display name (case-insensitive), e.g. `A`, `Space`, `LShift`. Names
     /// shared by several keys (the OLED menu keys) and unknown names give `None`.
     pub fn from_name(name: &str) -> Option<Key> {
-        let mut found = Key::all().filter(|k| k.name().eq_ignore_ascii_case(name) && k.name() != "?");
+        let mut found =
+            Key::all().filter(|k| k.name().eq_ignore_ascii_case(name) && k.name() != "?");
         let k = found.next()?;
         found.next().is_none().then_some(k)
     }
@@ -98,8 +105,9 @@ pub fn hid_name(hid: u8) -> &'static str {
         "S", "T", "U", "V", "W", "X", "Y", "Z",
     ];
     const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
-    const FKEYS: [&str; 12] =
-        ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
+    const FKEYS: [&str; 12] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    ];
     match hid {
         0x04..=0x1D => LETTERS[(hid - 0x04) as usize],
         0x1E..=0x27 => DIGITS[(hid - 0x1E) as usize],
@@ -171,7 +179,10 @@ mod tests {
 
     #[test]
     fn oled_keys_are_the_last_six() {
-        let oled: Vec<usize> = Key::all().filter(|k| k.is_oled_key()).map(Key::index).collect();
+        let oled: Vec<usize> = Key::all()
+            .filter(|k| k.is_oled_key())
+            .map(Key::index)
+            .collect();
         assert_eq!(oled, vec![94, 95, 96, 97, 98, 99]);
     }
 
@@ -206,7 +217,11 @@ mod tests {
     fn hid_codes_are_unique() {
         let mut seen = std::collections::HashSet::new();
         for k in Key::all() {
-            assert!(seen.insert(k.default_hid()), "duplicate {}", k.default_hid());
+            assert!(
+                seen.insert(k.default_hid()),
+                "duplicate {}",
+                k.default_hid()
+            );
         }
     }
 }

@@ -19,13 +19,26 @@ pub fn describe(key: Key, m: &Mapping) -> Option<String> {
         if codes.is_empty() {
             return Some("nothing".into());
         }
-        return Some(codes.iter().map(|&c| hid_name(c)).collect::<Vec<_>>().join("+"));
+        return Some(
+            codes
+                .iter()
+                .map(|&c| hid_name(c))
+                .collect::<Vec<_>>()
+                .join("+"),
+        );
     }
-    Some(format!("function {:02x} [{}]", m.function, hex(&m.key_codes)))
+    Some(format!(
+        "function {:02x} [{}]",
+        m.function,
+        hex(&m.key_codes)
+    ))
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn label(key: Key) -> String {
@@ -43,13 +56,28 @@ pub fn report(p: &Profile, oled: bool) -> String {
         v.device.schema.get(),
         v.crc.get()
     );
-    s += &format!("guid     {}\n", v.guid.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    s += &format!(
+        "guid     {}\n",
+        v.guid
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
 
     let remaps: Vec<String> = Key::all()
         .filter(|k| !k.is_oled_key())
-        .filter_map(|k| describe(k, &p.mapping(Layer::Normal, k)).map(|d| format!("  {} -> {d}", label(k))))
+        .filter_map(|k| {
+            describe(k, &p.mapping(Layer::Normal, k)).map(|d| format!("  {} -> {d}", label(k)))
+        })
         .collect();
-    s += &format!("remaps   {}\n", if remaps.is_empty() { "none".into() } else { remaps.len().to_string() });
+    s += &format!(
+        "remaps   {}\n",
+        if remaps.is_empty() {
+            "none".into()
+        } else {
+            remaps.len().to_string()
+        }
+    );
     for r in remaps {
         s += &r;
         s.push('\n');
@@ -59,7 +87,12 @@ pub fn report(p: &Profile, oled: bool) -> String {
         .filter_map(|k| {
             let m = p.mapping(Layer::Meta, k);
             (m.function != 0 || m.key_codes != [0; 4]).then(|| {
-                format!("  {} -> function {:02x} [{}]", label(k), m.function, hex(&m.key_codes))
+                format!(
+                    "  {} -> function {:02x} [{}]",
+                    label(k),
+                    m.function,
+                    hex(&m.key_codes)
+                )
             })
         })
         .collect();
@@ -76,7 +109,11 @@ pub fn report(p: &Profile, oled: bool) -> String {
             Some(l) => format!("{:.1} mm", l.mm()),
             None => {
                 let d = &v.device;
-                format!("unknown (h {}, l {})", d.sensitivity_h[k.index()], d.sensitivity_l[k.index()])
+                format!(
+                    "unknown (h {}, l {})",
+                    d.sensitivity_h[k.index()],
+                    d.sensitivity_l[k.index()]
+                )
             }
         };
         groups.entry(label).or_default().push(k);
@@ -119,29 +156,70 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> Option<Profile> {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local").join(name);
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/local")
+            .join(name);
         Some(Profile::parse(&std::fs::read(p).ok()?).unwrap())
     }
 
     #[test]
     fn default_binding_is_not_a_remap() {
         let a = Key::from_hid(0x04).unwrap();
-        assert_eq!(describe(a, &Mapping { function: 0x51, key_codes: [4, 0, 0, 0] }), None);
-        assert_eq!(describe(a, &Mapping { function: 0x51, key_codes: [5, 0, 0, 0] }).unwrap(), "B");
         assert_eq!(
-            describe(a, &Mapping { function: 0x51, key_codes: [0xE0, 0x2C, 0, 0] }).unwrap(),
+            describe(
+                a,
+                &Mapping {
+                    function: 0x51,
+                    key_codes: [4, 0, 0, 0]
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            describe(
+                a,
+                &Mapping {
+                    function: 0x51,
+                    key_codes: [5, 0, 0, 0]
+                }
+            )
+            .unwrap(),
+            "B"
+        );
+        assert_eq!(
+            describe(
+                a,
+                &Mapping {
+                    function: 0x51,
+                    key_codes: [0xE0, 0x2C, 0, 0]
+                }
+            )
+            .unwrap(),
             "LCtrl+Space"
         );
     }
 
     #[test]
     fn reports_fixture_profiles() {
-        let Some(p) = fixture("save_remap_a_to_b.bin") else { return };
+        let Some(p) = fixture("save_remap_a_to_b.bin") else {
+            return;
+        };
         assert!(report(&p, false).contains("A (#29) -> B"));
-        let Some(p) = fixture("save_act_a_2_0.bin") else { return };
-        assert!(report(&p, false).contains("2.0 mm: A"), "{}", report(&p, false));
-        let Some(p) = fixture("slot_80.bin") else { return };
+        let Some(p) = fixture("save_act_a_2_0.bin") else {
+            return;
+        };
+        assert!(
+            report(&p, false).contains("2.0 mm: A"),
+            "{}",
+            report(&p, false)
+        );
+        let Some(p) = fixture("slot_80.bin") else {
+            return;
+        };
         let r = report(&p, true);
-        assert!(r.contains("\"Default\"") && r.contains("remaps   none"), "{r}");
+        assert!(
+            r.contains("\"Default\"") && r.contains("remaps   none"),
+            "{r}"
+        );
     }
 }

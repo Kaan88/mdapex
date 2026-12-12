@@ -98,7 +98,10 @@ fn reply(bytes: &[u8]) -> Output {
 
 impl MockTransport {
     fn slot_of_file(file: u8) -> Slot {
-        Slot::ALL.into_iter().find(|s| *s as u8 == file).expect("validated")
+        Slot::ALL
+            .into_iter()
+            .find(|s| *s as u8 == file)
+            .expect("validated")
     }
 
     /// `02` erase and `B1` validate. Returns `None` when the reply is to be swallowed.
@@ -163,7 +166,9 @@ impl MockTransport {
     /// Slots filled with a recognisable pattern (not valid profiles).
     pub fn synthetic() -> MockTransport {
         MockTransport::new(std::array::from_fn(|s| {
-            (0..IMAGE_LEN).map(|i| (i as u32).wrapping_mul(31).wrapping_add(s as u32 * 7) as u8).collect()
+            (0..IMAGE_LEN)
+                .map(|i| (i as u32).wrapping_mul(31).wrapping_add(s as u32 * 7) as u8)
+                .collect()
         }))
     }
 
@@ -220,7 +225,10 @@ impl MockTransport {
 
     /// Number of erases received so far (one per write attempt).
     pub fn erases(&self) -> usize {
-        self.sent.iter().filter(|s| matches!(s, Sent::Output(r) if r[0] == 0x02)).count()
+        self.sent
+            .iter()
+            .filter(|s| matches!(s, Sent::Output(r) if r[0] == 0x02))
+            .count()
     }
 
     fn answer(&mut self, request: &Output) -> Result<Option<Output>> {
@@ -258,7 +266,10 @@ impl MockTransport {
                 reply(&[0x34, status])
             }
             _ => {
-                return Err(Error::Hid(format!("mock: refuses output report {:02x?}", &request[..4])));
+                return Err(Error::Hid(format!(
+                    "mock: refuses output report {:02x?}",
+                    &request[..4]
+                )));
             }
         };
         if std::mem::take(&mut self.drop_next_reply) {
@@ -285,7 +296,9 @@ impl RawIo for Io<'_> {
     }
 
     fn read_input(&mut self, buf: &mut [u8; OUTPUT_LEN + 1], _timeout_ms: i32) -> Result<usize> {
-        let Some(r) = self.0.input.pop_front() else { return Ok(0) };
+        let Some(r) = self.0.input.pop_front() else {
+            return Ok(0);
+        };
         if self.0.report_id_in_reads {
             buf[0] = 0;
             buf[1..].copy_from_slice(&r);
@@ -312,7 +325,12 @@ impl Transport for MockTransport {
         }
         let mut stats = ExchangeStats::default();
         // A dropped reply costs the real timeout on hardware; cap it so tests stay fast.
-        let r = exchange_raw(&mut Io(self), request, timeout.min(Duration::from_millis(20)), &mut stats);
+        let r = exchange_raw(
+            &mut Io(self),
+            request,
+            timeout.min(Duration::from_millis(20)),
+            &mut stats,
+        );
         self.stats = stats;
         // Make sure the shared payload logic agrees with what the mock produced.
         if let Ok(reply) = &r {
@@ -339,7 +357,9 @@ impl Transport for MockTransport {
             let slot = Self::slot_of_file(report[2]);
             let dst = &mut self.slots[slot.index() as usize][offset..offset + CHUNK_LEN];
             dst.copy_from_slice(&report[9..9 + CHUNK_LEN]);
-            if self.fault == WriteFault::CorruptChunk(n) || self.fault == WriteFault::CorruptChunkUnnoticed(n) {
+            if self.fault == WriteFault::CorruptChunk(n)
+                || self.fault == WriteFault::CorruptChunkUnnoticed(n)
+            {
                 dst[17] ^= 0x40;
             }
             return Ok(());
@@ -349,7 +369,10 @@ impl Transport for MockTransport {
             return Ok(());
         }
         let offset = u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
-        let slot = Slot::ALL.into_iter().find(|s| *s as u8 == report[2]).expect("validated");
+        let slot = Slot::ALL
+            .into_iter()
+            .find(|s| *s as u8 == report[2])
+            .expect("validated");
         self.pending_read = Some((slot, offset));
         Ok(())
     }
