@@ -12,6 +12,7 @@ pub mod flash;
 pub mod flash_write;
 pub mod keys;
 pub mod oled;
+pub mod pending;
 pub mod profile;
 
 /// USB vendor id of SteelSeries.
