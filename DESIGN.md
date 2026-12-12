@@ -148,6 +148,8 @@ Implementation: **`zerocopy` 0.8** over a `#[repr(C, packed)]` struct whose memb
   section 5 step 6. The meta layer is refused until a capture shows how GG updates its mask;
   so are remapping Fn and the OLED keys, and names of 24 characters (no terminator left). The
   pre-flight check also refuses edits a setter would refuse and slot padding that is not FF.
+  It also holds changed bytes to the setters' value rules (mapping `51 <key code> 00 00 00`,
+  a threshold pair from the table, a zero-padded 1..23 character name), not only to their place.
   A fixture test checks the setters against GG's saves byte for byte (runs where the private
   dumps are).
 

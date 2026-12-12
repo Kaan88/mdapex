@@ -10,9 +10,10 @@
 use std::fmt;
 use std::ops::Range;
 
+use crate::actuation::Level;
 use crate::flash::IMAGE_LEN;
 use crate::keys::{Key, NUM_ANALOG_SLOTS, NUM_KEYS};
-use crate::profile::{CRC_OFFSET, DeviceProfileV8, PROFILE_LEN, ParseError, Profile, ProfileV8};
+use crate::profile::{CRC_OFFSET, DeviceProfileV8, FUNCTION_KEY, PROFILE_LEN, ParseError, Profile, ProfileV8, key_code_ok, name_ok};
 
 /// One change the user asked for. Each owns fixed byte ranges of the profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +142,30 @@ impl Edit {
             Edit::Actuation(k) => vec![element("sensitivity_h", k.index()), element("sensitivity_l", k.index())],
         }
     }
+
+    /// Whether the bytes this edit owns in `new` hold a value the matching setter writes: a
+    /// zero-padded name of 1..=23 printable ASCII characters, a mapping `51 <code> 00 00 00` with
+    /// a keyboard key code, a threshold pair from the actuation table. Owning the bytes is not
+    /// enough: a mapping entry could otherwise carry any function, and thresholds any value.
+    fn value_ok(self, new: &Profile) -> bool {
+        let v = new.view();
+        match self {
+            Edit::Rename => {
+                let end = v.name.iter().position(|&b| b == 0).unwrap_or(v.name.len());
+                name_ok(&v.name[..end]) && v.name[end..].iter().all(|&b| b == 0)
+            }
+            Edit::Remap(k) => {
+                let m = v.button_mappings[k.index()];
+                m.function == FUNCTION_KEY && key_code_ok(m.key_codes[0]) && m.key_codes[1..] == [0, 0, 0]
+            }
+            Edit::Actuation(k) => {
+                // Exact table pairs only: the legacy pairs `Level::from_thresholds` reads are
+                // never written.
+                let pair = (v.device.sensitivity_h[k.index()], v.device.sensitivity_l[k.index()]);
+                (Level::MIN.get()..=Level::MAX.get()).filter_map(Level::new).any(|l| l.thresholds() == pair)
+            }
+        }
+    }
 }
 
 /// One changed element, named.
@@ -193,6 +218,10 @@ pub enum PreflightError {
     BadEdit(Edit),
     /// A 12500-byte slot image whose padding after the profile is not all `FF`.
     Padding,
+    /// These elements changed inside a requested edit's bytes, but to a value no setter writes
+    /// (a mapping that is not `51 <key code> 00 00 00`, thresholds that are no actuation level,
+    /// a name that is not 1..=23 printable ASCII characters, zero padded).
+    Value(Vec<Change>),
 }
 
 impl fmt::Display for PreflightError {
@@ -201,6 +230,13 @@ impl fmt::Display for PreflightError {
             PreflightError::Parse(e) => write!(f, "the new profile is not valid: {e}"),
             PreflightError::BadEdit(e) => write!(f, "{e:?} is not an edit this tool makes"),
             PreflightError::Padding => write!(f, "the slot image's padding after the profile is not all FF"),
+            PreflightError::Value(c) => {
+                write!(f, "the new profile holds values this tool does not write:")?;
+                for c in c {
+                    write!(f, " {c};")?;
+                }
+                Ok(())
+            }
             PreflightError::Outside(c) => {
                 write!(f, "the new profile changes fields that were not asked for:")?;
                 for c in c {
@@ -216,7 +252,7 @@ impl std::error::Error for PreflightError {}
 
 /// Check `new` (bytes about to be written) against `base` (the slot as read in this session):
 /// `new` must parse by itself, and every changed element must lie inside the ranges of `edits`
-/// or be the CRC. Returns the named changes for display. No edits and no changes is valid (the
+/// or be the CRC, and hold a value the matching setter writes. Returns the named changes for display. No edits and no changes is valid (the
 /// identity rewrite of DESIGN M4).
 pub fn preflight(base: &Profile, new: &[u8], edits: &[Edit]) -> Result<Vec<Change>, PreflightError> {
     for e in edits {
@@ -236,15 +272,24 @@ pub fn preflight(base: &Profile, new: &[u8], edits: &[Edit]) -> Result<Vec<Chang
     if !outside.is_empty() {
         return Err(PreflightError::Outside(outside));
     }
+    // What changed must also be a value a setter writes. Unchanged bytes are not judged: the
+    // slot may already hold something this tool would not write (a legacy threshold pair).
+    let touched = |e: &Edit, c: &Change| e.ranges().iter().any(|a| a.start <= c.range.start && c.range.end <= a.end);
+    let bad: Vec<Change> = changes
+        .iter()
+        .filter(|c| edits.iter().any(|e| touched(e, c) && !e.value_ok(&parsed)))
+        .cloned()
+        .collect();
+    if !bad.is_empty() {
+        return Err(PreflightError::Value(bad));
+    }
     Ok(changes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actuation::Level;
-    use crate::flash::IMAGE_LEN;
-    use crate::profile::{EditError, FUNCTION_KEY, Layer};
+    use crate::profile::{EditError, Layer};
 
     /// A minimal valid profile (same shape as the device crate's mock): schemas 3 / 8, every
     /// analog key at 1.8 mm, every normal mapping `51 <default hid>`.
@@ -405,6 +450,93 @@ mod tests {
         }
         // Remap refuses Fn, like the setter.
         assert_eq!(base().set_remap(Layer::Normal, fn_key, 0x05), Err(EditError::FixedKey(fn_key)));
+    }
+
+    /// `raw` with its CRC recomputed, so it parses.
+    fn sealed(mut raw: [u8; PROFILE_LEN]) -> [u8; PROFILE_LEN] {
+        let crc = crate::crc::stm32_crc(&raw[..CRC_OFFSET]).unwrap();
+        raw[CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn preflight_refuses_values_no_setter_writes() {
+        let b = base();
+        let a = key(0x04);
+        let bad_value = |raw: [u8; PROFILE_LEN], edit: Edit, fields: &[&str]| match preflight(&b, &sealed(raw), &[edit]) {
+            Err(PreflightError::Value(c)) => assert_eq!(c.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(), fields),
+            other => panic!("{edit:?}: {other:?}"),
+        };
+        // A's mapping entry (225..230): another function, a code outside the keyboard page,
+        // extra codes. All inside the bytes Remap(A) owns.
+        for (at, v) in [(225, 0x00), (225, 0x52), (226, 0xF0), (226, 0x00), (227, 0x05), (229, 0x01)] {
+            let mut raw = *b.as_bytes();
+            raw[at] = v;
+            bad_value(raw, Edit::Remap(a), &["button_mappings[A]"]);
+        }
+        // Thresholds that are no level: zero, a legacy pair, only one byte of a pair changed.
+        for (h, l) in [(0, 0), (255, 255), (57, 62), (50, 46), (57, 42)] {
+            let mut raw = *b.as_bytes();
+            raw[1084 + 29] = h;
+            raw[1154 + 29] = l;
+            let changed: Vec<&str> =
+                [("sensitivity_h[A]", h != 47), ("sensitivity_l[A]", l != 42)].iter().filter(|x| x.1).map(|x| x.0).collect();
+            bad_value(raw, Edit::Actuation(a), &changed);
+        }
+        // Names: empty, 24 characters, not printable, bytes after the terminator.
+        for name in [&[0u8; 24][..], &[b'x'; 24][..], b"tab\there", b"ok\0junk"] {
+            let mut raw = *b.as_bytes();
+            raw[4..28].fill(0);
+            raw[4..4 + name.len()].copy_from_slice(name);
+            bad_value(raw, Edit::Rename, &["name"]);
+        }
+        // A good edit next to a bad one: only the bad one is named.
+        let mut p = b.clone();
+        p.set_name("fine").unwrap();
+        let mut raw = *p.as_bytes();
+        raw[226] = 0xFF;
+        match preflight(&b, &sealed(raw), &[Edit::Rename, Edit::Remap(a)]) {
+            Err(PreflightError::Value(c)) => assert_eq!(c[0].field, "button_mappings[A]"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn preflight_does_not_judge_bytes_that_did_not_change() {
+        // A slot that already holds a legacy threshold pair and a non-key mapping: asking for
+        // edits there without changing them is fine, and so is replacing them with good values.
+        let mut raw = *base().as_bytes();
+        (raw[1084 + 29], raw[1154 + 29]) = (50, 46);
+        raw[225] = 0x52;
+        let b = Profile::parse(&sealed(raw)).unwrap();
+        let a = key(0x04);
+        assert_eq!(preflight(&b, b.as_bytes(), &[Edit::Actuation(a), Edit::Remap(a)]).unwrap(), vec![]);
+        let mut p = b.clone();
+        p.set_actuation(a, Level::new(18).unwrap()).unwrap();
+        p.set_remap(Layer::Normal, a, 0x05).unwrap();
+        assert_eq!(preflight(&b, p.as_bytes(), &[Edit::Actuation(a), Edit::Remap(a)]).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn every_setter_result_passes_preflight() {
+        let b = base();
+        for k in Key::all() {
+            let mut p = b.clone();
+            if p.set_remap(Layer::Normal, k, 0xE7).is_ok() {
+                preflight(&b, p.as_bytes(), &[Edit::Remap(k)]).unwrap();
+            }
+            for n in 1..=40 {
+                let mut p = b.clone();
+                if p.set_actuation(k, Level::new(n).unwrap()).is_ok() {
+                    preflight(&b, p.as_bytes(), &[Edit::Actuation(k)]).unwrap();
+                }
+            }
+        }
+        for name in ["x", " ", "twenty-three characters", "~!@#"] {
+            let mut p = b.clone();
+            p.set_name(name).unwrap();
+            preflight(&b, p.as_bytes(), &[Edit::Rename]).unwrap();
+        }
     }
 
     #[test]
