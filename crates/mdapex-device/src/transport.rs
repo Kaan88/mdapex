@@ -15,6 +15,9 @@ pub trait Transport: sealed::Sealed {
     /// Send an output report and return the input report that answers it (the one whose first
     /// byte echoes `request[0]`). Stale input queued before the request is discarded.
     fn exchange(&mut self, request: &Output) -> Result<Output>;
+    /// [`Transport::exchange`] with a longer reply timeout, for the flash erase (seconds, not
+    /// milliseconds). Same checks as `exchange`.
+    fn exchange_slow(&mut self, request: &Output, timeout: std::time::Duration) -> Result<Output>;
     /// Send a feature report (SET_REPORT, feature).
     fn set_feature(&mut self, report: &Feature) -> Result<()>;
     /// Fetch a feature report (GET_REPORT, feature).

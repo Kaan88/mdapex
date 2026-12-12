@@ -15,15 +15,18 @@
 //!    change nothing outside the requested [`Edit`]s. Re-read the slot's backup file from disk.
 //! 3. GG's sequence: erase (`02`), 25 chunks (`03`), validate (`B1`); then, beyond GG, read the
 //!    slot back and compare all 12500 bytes.
-//! 4. On any failure after the erase: try the same image again, up to [`ATTEMPTS`] in all; then
-//!    write the slot's backup (also read back); then stop. A stopped writer refuses every later
-//!    write, and the error names the backup folder.
-//! 5. Only after a verified write: load the slot (`B2`) and clear the volatile flag (`34 00`), as
-//!    GG does after a save.
+//!    The erase waits up to [`flash_write::ERASE_TIMEOUT_MS`] for its reply.
+//! 4. On any failure after the erase: try the same image again, up to [`ATTEMPTS`] in all, each
+//!    try behind the gate again; then write the slot's backup (also read back); then stop. The
+//!    stop is kept in the [`LiveKeyboard`], so the session stays read-only even if the keyboard is
+//!    taken back out of the writer, and the error names the backup folder.
+//! 5. Only after a verified write: load the slot (`B2`) if it is the active slot the caller named,
+//!    and clear the volatile flag (`34 00`), as GG does after a save. Loading any other slot would
+//!    switch profiles, so a write to an inactive slot sends no `B2`.
 
 use mdapex_proto::edit::{Change, Edit, preflight};
 use mdapex_proto::flash::{CHUNK_LEN, Slot, chunk_offsets};
-use mdapex_proto::flash_write;
+use mdapex_proto::flash_write::{self, ERASE_TIMEOUT_MS};
 use mdapex_proto::profile::Profile;
 
 use crate::backup::{Backup, DeviceInfo};
@@ -38,21 +41,24 @@ pub const RESTORE_ATTEMPTS: usize = 2;
 pub struct FlashWriter<T: Transport> {
     live: LiveKeyboard<T>,
     backup: Backup,
+    /// The slot the caller says is active (the tool cannot read it).
+    active: Slot,
     /// What each slot should hold now: its backup, or the last image this session wrote.
     expected: [Vec<u8>; 5],
-    stopped: Option<String>,
 }
 
 impl FlashWriter<MockTransport> {
     /// Start a write session on the mock: back up all five slots into `backup_dir` (which must
-    /// not already hold a backup) before anything else. `created` and `tool` go into the manifest.
+    /// not already hold a backup) before anything else. `active` is the slot active on the
+    /// keyboard, as the user asserts it. `created` and `tool` go into the manifest.
     pub fn begin(
         live: LiveKeyboard<MockTransport>,
+        active: Slot,
         backup_dir: &std::path::Path,
         created: &str,
         tool: &str,
     ) -> Result<Self> {
-        FlashWriter::begin_any(live, backup_dir, created, tool)
+        FlashWriter::begin_any(live, active, backup_dir, created, tool)
     }
 }
 
@@ -65,8 +71,22 @@ pub struct Written {
     pub attempts: usize,
 }
 
+/// How one try of [`FlashWriter::write_image`] failed.
+enum Fail {
+    /// Nothing reached the keyboard (the erase was refused or gated): the slot is untouched.
+    NotSent(Error),
+    /// The erase may have run: the slot's state is unknown.
+    Sent(Error),
+}
+
 impl<T: Transport> FlashWriter<T> {
-    fn begin_any(mut live: LiveKeyboard<T>, backup_dir: &std::path::Path, created: &str, tool: &str) -> Result<Self> {
+    fn begin_any(
+        mut live: LiveKeyboard<T>,
+        active: Slot,
+        backup_dir: &std::path::Path,
+        created: &str,
+        tool: &str,
+    ) -> Result<Self> {
         live.gate()?;
         let kb = live.reader();
         let device = DeviceInfo { firmware: kb.firmware_version()?, layout: kb.layout()?, region: kb.region()? };
@@ -76,7 +96,7 @@ impl<T: Transport> FlashWriter<T> {
         }
         let expected = images.clone();
         let backup = Backup::create(backup_dir, images, &device, created, tool)?;
-        Ok(FlashWriter { live, backup, expected, stopped: None })
+        Ok(FlashWriter { live, backup, active, expected })
     }
 
     pub fn backup(&self) -> &Backup {
@@ -88,20 +108,21 @@ impl<T: Transport> FlashWriter<T> {
         &mut self.live
     }
 
+    /// The keyboard session back. If a write failed, it stays stopped (read-only).
     pub fn into_live(self) -> LiveKeyboard<T> {
         self.live
     }
 
-    /// Why the writer stopped, if it did. A stopped writer refuses every write.
+    /// Why the session stopped, if it did. A stopped session refuses every write.
     pub fn stopped(&self) -> Option<&str> {
-        self.stopped.as_deref()
+        self.live.stopped()
     }
 
     /// Write `new` to `slot`, where `new` is the slot's current profile changed only by `edits`.
     /// An empty `edits` with an unchanged profile is the identity rewrite (DESIGN M4).
     pub fn write_slot(&mut self, slot: Slot, new: &Profile, edits: &[Edit]) -> Result<Written> {
-        if let Some(why) = &self.stopped {
-            return Err(Error::WriterStopped(why.clone()));
+        if let Some(why) = self.live.stopped() {
+            return Err(Error::WriterStopped(why.into()));
         }
         let index = slot.index();
         // Read-modify-write: the slot must still hold what was backed up (or what this session
@@ -116,25 +137,27 @@ impl<T: Transport> FlashWriter<T> {
         self.backup.verify_slot(slot)?;
         let image = new.to_image();
 
-        self.live.gate()?;
         let mut last = None;
         for attempt in 1..=ATTEMPTS {
-            match self.write_image(slot, &image) {
+            match self.write_image(slot, &image, true) {
                 Ok(()) => {
                     self.expected[index as usize] = image;
-                    self.live.load_profile(slot)?;
+                    if slot == self.active {
+                        self.live.load_profile(slot)?;
+                    }
                     self.live.clear_volatile()?;
                     return Ok(Written { changes, attempts: attempt });
                 }
-                // Refused before anything was sent (the HID allow-list): nothing to recover.
-                Err(Error::Refused(why)) if attempt == 1 => return Err(Error::Refused(why)),
-                Err(e) => last = Some(e),
+                // Nothing was sent on the first try: the slot is as it was, nothing to recover.
+                Err(Fail::NotSent(e)) if attempt == 1 => return Err(e),
+                Err(Fail::NotSent(e) | Fail::Sent(e)) => last = Some(e),
             }
         }
         let cause = last.map(|e| e.to_string()).unwrap_or_default();
         let backup_dir = self.backup.dir().to_path_buf();
         let restore = self.backup.image(slot).to_vec();
-        let restored = (0..RESTORE_ATTEMPTS).any(|_| self.write_image(slot, &restore).is_ok());
+        // The restore skips the SteelSeries gate: an erased slot is worse than a clash with GG.
+        let restored = (0..RESTORE_ATTEMPTS).any(|_| self.write_image(slot, &restore, false).is_ok());
         if restored {
             self.expected[index as usize] = restore;
         }
@@ -143,26 +166,34 @@ impl<T: Transport> FlashWriter<T> {
         } else {
             Error::WriteFailedUnrestored { index, backup: backup_dir, cause }
         };
-        self.stopped = Some(err.to_string());
+        self.live.stop(err.to_string());
         Err(err)
     }
 
-    /// Erase, 25 chunks, validate, read back. Any failure is an error; the slot's state is then
-    /// unknown.
-    fn write_image(&mut self, slot: Slot, image: &[u8]) -> Result<()> {
+    /// Erase (waiting up to [`ERASE_TIMEOUT_MS`]), 25 chunks, validate, read back. With `gated`,
+    /// the SteelSeries gate runs first.
+    fn write_image(&mut self, slot: Slot, image: &[u8], gated: bool) -> std::result::Result<(), Fail> {
+        if gated {
+            self.live.gate().map_err(Fail::NotSent)?;
+        }
         let kb = self.live.reader();
-        let reply = kb.exchange(&flash_write::erase(slot))?;
-        flash_write::parse_erase(&reply)?;
+        let timeout = std::time::Duration::from_millis(ERASE_TIMEOUT_MS);
+        let reply = match kb.exchange_slow(&flash_write::erase(slot), timeout) {
+            Err(e @ Error::Refused(_)) => return Err(Fail::NotSent(e)),
+            r => r.map_err(Fail::Sent)?,
+        };
+        let sent = |e: Error| Fail::Sent(e);
+        flash_write::parse_erase(&reply).map_err(|e| sent(e.into()))?;
         for offset in chunk_offsets() {
             let at = offset as usize;
             let report = flash_write::write_chunk(slot, offset, &image[at..at + CHUNK_LEN])
                 .expect("offsets come from chunk_offsets");
-            kb.set_feature(&report)?;
+            kb.set_feature(&report).map_err(sent)?;
         }
-        let reply = kb.exchange(&flash_write::validate_profile(slot))?;
-        flash_write::parse_validate(&reply)?;
-        if kb.read_slot(slot)? != image {
-            return Err(Error::ReadBack { index: slot.index() });
+        let reply = kb.exchange(&flash_write::validate_profile(slot)).map_err(sent)?;
+        flash_write::parse_validate(&reply).map_err(|e| sent(e.into()))?;
+        if kb.read_slot(slot).map_err(sent)? != image {
+            return Err(Fail::Sent(Error::ReadBack { index: slot.index() }));
         }
         Ok(())
     }

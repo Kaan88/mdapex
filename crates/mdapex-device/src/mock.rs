@@ -49,6 +49,8 @@ pub enum WriteFault {
     CorruptChunk(usize),
     /// `B1` answers with this status.
     ValidateStatus(u8),
+    /// The `n`th chunk is refused before it is sent (as an allow-list would), after the erase.
+    RefuseChunk(usize),
 }
 
 pub struct MockTransport {
@@ -74,6 +76,8 @@ pub struct MockTransport {
     pub live_actuation: Option<Box<Feature>>,
     /// Faults for the next flash writes, one per erase, in order; an empty queue means no fault.
     pub write_faults: VecDeque<WriteFault>,
+    /// The reply timeout the last erase (`02`) was sent with.
+    pub erase_timeout: Option<Duration>,
     /// The fault of the write in progress.
     fault: WriteFault,
     chunks_seen: usize,
@@ -142,6 +146,7 @@ impl MockTransport {
             volatile: false,
             live_actuation: None,
             write_faults: VecDeque::new(),
+            erase_timeout: None,
             fault: WriteFault::None,
             chunks_seen: 0,
             input: VecDeque::new(),
@@ -292,8 +297,18 @@ impl crate::transport::sealed::Sealed for MockTransport {}
 
 impl Transport for MockTransport {
     fn exchange(&mut self, request: &Output) -> Result<Output> {
+        self.exchange_slow(request, Duration::from_millis(20))
+    }
+
+    /// The mock answers at once, so the timeout only bounds a dropped reply. An erase's timeout
+    /// is recorded in [`MockTransport::erase_timeout`].
+    fn exchange_slow(&mut self, request: &Output, timeout: Duration) -> Result<Output> {
+        if request[0] == 0x02 {
+            self.erase_timeout = Some(timeout);
+        }
         let mut stats = ExchangeStats::default();
-        let r = exchange_raw(&mut Io(self), request, Duration::from_millis(20), &mut stats);
+        // A dropped reply costs the real timeout on hardware; cap it so tests stay fast.
+        let r = exchange_raw(&mut Io(self), request, timeout.min(Duration::from_millis(20)), &mut stats);
         self.stats = stats;
         // Make sure the shared payload logic agrees with what the mock produced.
         if let Ok(reply) = &r {
@@ -310,6 +325,9 @@ impl Transport for MockTransport {
             flash_write::validate_feature(report).map_err(Error::Refused)?;
             let n = self.chunks_seen;
             self.chunks_seen += 1;
+            if self.fault == WriteFault::RefuseChunk(n) {
+                return Err(Error::Refused(format!("mock: chunk {n} refused")));
+            }
             if self.fault == WriteFault::FailChunk(n) {
                 return Err(Error::Hid(format!("mock: chunk {n} failed")));
             }

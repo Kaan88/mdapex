@@ -313,10 +313,14 @@ passes; nothing in a later step is attempted before.
 
 M0.5 status (mock only): `mdapex_device::write::FlashWriter` does steps 4 to 9 of section 5
 against `MockTransport`: backup of all five slots first, read-modify-write check, pre-flight diff,
-GG's `02` → 25 × `03` → `B1`, a full read-back, up to three tries, then restore of the backup
-and a stopped writer; `B2` and `34 00` only after a verified write. Tests in
+GG's `02` (waiting up to 5 s) → 25 × `03` → `B1`, a full read-back, up to three tries with the
+SteelSeries gate before each, then restore of the backup and a session that stays read-only
+(also for volatile commands and a new writer); `34 00` only after a verified write, and `B2`
+only when the written slot is the active one the user named (loading another slot would switch
+profiles). Tests in
 `crates/mdapex-device/tests/flash_write.rs` inject each fault (erase status, lost erase reply,
-failed chunk, corrupt chunk, `B1` status, failed restore). The writer has no HID constructor and
+failed chunk, chunk refused after the erase, corrupt chunk, `B1` status, failed restore, GG
+starting mid-session). The writer has no HID constructor and
 the HID allow-list still refuses `02`, `03` and `B1`; enabling them is M4, on the keyboard. Not
 yet modelled: the erase reply's real format (the mock answers `02 <status>`, not captured), GG's
 trailing `90`, and the keyboard's timing for an erase.

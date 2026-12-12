@@ -1,7 +1,7 @@
 //! The gated slot write against the mock, including injected failures (DESIGN M0.5).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use mdapex_device::mock::{Sent, WriteFault};
 use mdapex_device::{Error, FlashWriter, Keyboard, LiveKeyboard, MockTransport, Pacing};
@@ -37,7 +37,7 @@ fn gg_running() -> Option<Vec<String>> {
 
 fn writer(t: MockTransport, dir: &TempDir) -> FlashWriter<MockTransport> {
     let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), no_gg).unwrap();
-    FlashWriter::begin(live, &dir.0, "test", "mdapex test").unwrap()
+    FlashWriter::begin(live, Slot::Slot1, &dir.0, "test", "mdapex test").unwrap()
 }
 
 fn a() -> Key {
@@ -180,12 +180,87 @@ fn a_changed_backup_file_is_refused() {
     assert_eq!(mock(w).erases(), 0);
 }
 
+static GG: AtomicBool = AtomicBool::new(false);
+
+/// A process probe that sees GG only once the test says it started.
+fn gg_later() -> Option<Vec<String>> {
+    Some(if GG.load(Ordering::SeqCst) { vec!["SteelSeriesGG.exe".into()] } else { vec![] })
+}
+
+/// The only test that uses [`GG`], so parallel tests do not see it.
+#[test]
+fn steelseries_starting_blocks_backups_and_writes() {
+    let d = TempDir::new();
+    let live = LiveKeyboard::with_mock(Keyboard::new(MockTransport::valid_profiles(), Pacing::NONE), gg_later).unwrap();
+    let mut w = FlashWriter::begin(live, Slot::Slot1, &d.0, "t", "t").unwrap();
+    let new = changed(&mut w);
+    GG.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]),
+        Err(Error::SteelSeriesRunning(_))
+    ));
+    assert!(w.stopped().is_none(), "nothing was sent, so the session is not stopped");
+    // A new session on the same keyboard: no backup is taken while GG runs.
+    let d2 = TempDir::new();
+    assert!(matches!(FlashWriter::begin(w.into_live(), Slot::Slot1, &d2.0, "t", "t"), Err(Error::SteelSeriesRunning(_))));
+    assert!(!d2.0.exists(), "no backup folder either");
+}
+
 #[test]
 fn no_session_while_steelseries_runs() {
-    let d = TempDir::new();
     let live = LiveKeyboard::with_mock(Keyboard::new(MockTransport::valid_profiles(), Pacing::NONE), gg_running);
     assert!(matches!(live, Err(Error::SteelSeriesRunning(_))));
-    assert!(!d.0.exists(), "no backup either");
+}
+
+#[test]
+fn the_erase_waits_long_enough() {
+    let d = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &d);
+    let new = changed(&mut w);
+    w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]).unwrap();
+    assert_eq!(mock(w).erase_timeout, Some(std::time::Duration::from_millis(5000)));
+}
+
+#[test]
+fn an_inactive_slot_is_written_without_switching_profiles() {
+    let d = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &d);
+    let mut p = Profile::parse(w.backup().image(Slot::Slot3)).unwrap();
+    p.set_name("slot three").unwrap();
+    w.write_slot(Slot::Slot3, &p, &[Edit::Rename]).unwrap();
+    let t = mock(w);
+    assert_eq!(t.slot(Slot::Slot3), &p.to_image()[..]);
+    assert!(!t.sent().iter().any(|s| matches!(s, Sent::Output(r) if r[0] == 0xB2)), "no B2");
+    assert!(t.sent().iter().any(|s| matches!(s, Sent::Output(r) if r[0] == 0x34)));
+    assert_eq!(t.active, 1);
+}
+
+#[test]
+fn a_refusal_after_the_erase_is_recovered_not_ignored() {
+    let d = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.write_faults.push_back(WriteFault::RefuseChunk(5));
+    let mut w = writer(t, &d);
+    let new = changed(&mut w);
+    let written = w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]).unwrap();
+    assert_eq!(written.attempts, 2);
+}
+
+#[test]
+fn a_stopped_session_stays_stopped() {
+    let d = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.write_faults.extend([WriteFault::FailChunk(1); 3]);
+    let mut w = writer(t, &d);
+    let new = changed(&mut w);
+    assert!(matches!(w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]), Err(Error::WriteFailedRestored { .. })));
+    let mut live = w.into_live();
+    assert!(live.stopped().is_some());
+    // No new writer, and no volatile command either.
+    assert!(matches!(live.load_profile(Slot::Slot1), Err(Error::WriterStopped(_))));
+    let d2 = TempDir::new();
+    assert!(matches!(FlashWriter::begin(live, Slot::Slot1, &d2.0, "t", "t"), Err(Error::WriterStopped(_))));
+    assert!(!d2.0.exists());
 }
 
 #[test]
