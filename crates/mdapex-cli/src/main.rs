@@ -60,7 +60,7 @@ enum Command {
         #[arg(long)]
         oled: bool,
     },
-    /// Volatile commands (RAM only, no flash): reload a slot, volatile flag, live actuation.
+    /// Volatile commands (RAM only): reload a slot, volatile flag, live actuation, OLED and RGB.
     /// Without --write, prints what would be sent and changes nothing.
     Live {
         /// Actually send. Refuses while any SteelSeries program is running.

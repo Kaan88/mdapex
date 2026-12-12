@@ -1,7 +1,6 @@
 //! A session that may change the keyboard's **RAM** state: load a profile slot (`B2`), the
-//! volatile flag (`34`), live actuation (`38 61`). Nothing here erases or writes flash; the
-//! command builders for that do not exist, and the HID transport refuses any report that is not
-//! on the allow-list.
+//! volatile flag (`34`), live actuation (`38 61`), direct OLED (`1F 81/82`) and RGB (`40/41`).
+//! The HID transport refuses reports outside the allow-list, including flash writes.
 //!
 //! Getting a [`LiveKeyboard`] on real hardware goes through the write gate: no SteelSeries
 //! process may be running (checked again before every command; a failed check refuses), and the
@@ -10,8 +9,10 @@
 use std::time::Duration;
 
 use mdapex_proto::actuation::ActuationTable;
-use mdapex_proto::command::{self, Output};
+use mdapex_proto::command::{self, Feature, Output, Rgb};
 use mdapex_proto::flash::Slot;
+use mdapex_proto::keys::Key;
+use mdapex_proto::oled::Frame;
 use mdapex_proto::profile::Profile;
 
 #[cfg(windows)]
@@ -19,15 +20,15 @@ use crate::HidTransport;
 use crate::guard::{self, ProcessProbe};
 use crate::{Error, Keyboard, MockTransport, Result, Transport};
 
-/// Firmware versions the volatile commands were captured on.
+/// Firmware versions allowed by the volatile write gate. M3b commands still need hardware tests.
 pub const SUPPORTED_FIRMWARE: &[&str] = &["1.19.7"];
 
 /// Pause after `B2` before the next report. The reply comes after about 19 ms; GG sent its next
 /// command about 50 ms after the reply.
 pub const LOAD_SETTLE: Duration = Duration::from_millis(100);
 
-/// Pause after the (unanswered) `38 61` feature report before the confirming `90` query. GG sent
-/// nothing for seconds after it.
+/// Pause after a live feature report before the confirming `90` query. GG sent nothing for
+/// seconds after `38 61`.
 pub const LIVE_SETTLE: Duration = Duration::from_millis(100);
 
 /// The keyboard, with the volatile commands unlocked. Wraps a read-only [`Keyboard`].
@@ -174,10 +175,44 @@ impl<T: Transport> LiveKeyboard<T> {
     /// [`LiveKeyboard::load_profile`] of the active slot. The keyboard does not answer the feature
     /// report, so after a pause a firmware query (`90`, read-only) confirms it still responds.
     pub fn set_live_actuation(&mut self, table: &ActuationTable) -> Result<()> {
+        self.send_live_feature(&command::live_actuation(table), "38 61 (live actuation)")
+    }
+
+    /// Show a temporary OLED frame (`1F 81`), then check that the keyboard still answers `90`.
+    pub fn set_live_oled(&mut self, frame: &Frame) -> Result<()> {
+        self.send_live_feature(&command::oled_direct_write(frame), "1f 81 (direct OLED)")
+    }
+
+    /// Restore the profile OLED image (`1F 82`) and return the `1F 00 82` reply.
+    pub fn restore_oled(&mut self) -> Result<Output> {
         self.gate()?;
-        let what = "38 61 (live actuation)";
+        let what = "1f 82 (restore OLED)";
+        let reply = self
+            .kb
+            .exchange(&command::oled_stop_direct_write())
+            .map_err(|e| after_send(what, e))?;
+        command::parse_oled_stop_direct_write(&reply).map_err(|e| after_send(what, e.into()))?;
+        Ok(reply)
+    }
+
+    /// Change the selected keys' lighting (`40`), then check that the keyboard still answers `90`.
+    pub fn set_live_rgb(&mut self, colours: &[(Key, Rgb)]) -> Result<()> {
+        let report = command::rgb_direct(colours).map_err(Error::Refused)?;
+        self.send_live_feature(&report, "40 (direct RGB)")
+    }
+
+    /// Clear direct RGB (`41`). Return the raw matching reply since its format is undocumented.
+    pub fn clear_rgb(&mut self) -> Result<Output> {
+        self.gate()?;
         self.kb
-            .set_feature(&command::live_actuation(table))
+            .exchange(&command::rgb_clear())
+            .map_err(|e| after_send("41 (clear RGB)", e))
+    }
+
+    fn send_live_feature(&mut self, report: &Feature, what: &str) -> Result<()> {
+        self.gate()?;
+        self.kb
+            .set_feature(report)
             .map_err(|e| after_send(what, e))?;
         self.pause(LIVE_SETTLE);
         let fw = self

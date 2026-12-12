@@ -4,7 +4,7 @@
 //! Two groups of commands exist:
 //! - **read-only**: firmware version (`90`), layout (`F2`), region (`F5`), flash read (`83`);
 //! - **volatile** (RAM only, no flash): load a profile slot (`B2`), the profile volatile flag
-//!   (`34`) and live actuation (`38 61`, layer 0). Each was captured from GG.
+//!   (`34`), live actuation (`38 61`, layer 0), direct OLED (`1F 81/82`) and RGB (`40/41`).
 //!
 //! Commands that change the keyboard are added one at a time, each after review, and never as a
 //! generic "send these bytes". Flash erase/write (`02`, `03`) and region write (`75`) cannot be
@@ -14,7 +14,8 @@ use std::fmt;
 
 use crate::actuation::ActuationTable;
 use crate::flash::{CHUNK_LEN, PROFILE_FS, Slot};
-use crate::keys::NUM_ANALOG_KEYS;
+use crate::keys::{Key, NUM_ANALOG_KEYS};
+use crate::oled::{FRAME_LEN, Frame};
 
 /// Output/input report payload length.
 pub const OUTPUT_LEN: usize = 64;
@@ -35,6 +36,14 @@ const CMD_LIVE: u8 = 0x38;
 const LIVE_HALL_THRESHOLDS: u8 = 0x61;
 /// Layer byte of `38 61`: 0 = main actuation (captured). Layer 2 (second actuation) is not built.
 const THRESHOLD_LAYER_MAIN: u8 = 0x00;
+const CMD_OLED: u8 = 0x1F;
+const OLED_DIRECT_WRITE: u8 = 0x81;
+const OLED_STOP_DIRECT_WRITE: u8 = 0x82;
+const CMD_RGB_DIRECT: u8 = 0x40;
+const CMD_RGB_CLEAR: u8 = 0x41;
+
+/// Report capacity for `40 <n> (hid, r, g, b) × n`. Each entry must address a distinct lit key.
+pub const MAX_RGB_KEYS: usize = (FEATURE_LEN - 2) / 4;
 
 /// Command bytes of the read-only commands.
 pub const READ_ONLY_COMMANDS: &[u8] = &[
@@ -44,7 +53,14 @@ pub const READ_ONLY_COMMANDS: &[u8] = &[
     CMD_READ_REGION,
 ];
 /// Command bytes of the volatile (RAM-only) commands.
-pub const VOLATILE_COMMANDS: &[u8] = &[CMD_LOAD_PROFILE, CMD_SET_VOLATILE, CMD_LIVE];
+pub const VOLATILE_COMMANDS: &[u8] = &[
+    CMD_LOAD_PROFILE,
+    CMD_SET_VOLATILE,
+    CMD_LIVE,
+    CMD_OLED,
+    CMD_RGB_DIRECT,
+    CMD_RGB_CLEAR,
+];
 /// Every command byte this module can build: exactly the two lists above. A test checks every
 /// builder against it.
 pub const BUILT_COMMANDS: &[u8] = &[
@@ -55,6 +71,9 @@ pub const BUILT_COMMANDS: &[u8] = &[
     CMD_LOAD_PROFILE,
     CMD_SET_VOLATILE,
     CMD_LIVE,
+    CMD_OLED,
+    CMD_RGB_DIRECT,
+    CMD_RGB_CLEAR,
 ];
 /// The only `38 xx` sub-command this module can build.
 pub const LIVE_SUBCOMMANDS: &[u8] = &[LIVE_HALL_THRESHOLDS];
@@ -123,16 +142,63 @@ pub fn live_actuation(table: &ActuationTable) -> Feature {
     r
 }
 
+/// Temporary OLED image: `1F 81 <640 packed bytes>`, with two zero bytes after the frame.
+/// The direct image's packing and persistence still need a hardware check.
+pub fn oled_direct_write(frame: &Frame) -> Feature {
+    let mut r = [0u8; FEATURE_LEN];
+    r[..2].copy_from_slice(&[CMD_OLED, OLED_DIRECT_WRITE]);
+    r[2..2 + FRAME_LEN].copy_from_slice(frame.as_bytes());
+    r
+}
+
+/// Restore the profile OLED image: `1F 82`. GG's start-up capture shows reply `1F 00 82`.
+pub fn oled_stop_direct_write() -> Output {
+    output(&[CMD_OLED, OLED_STOP_DIRECT_WRITE])
+}
+
+/// A key colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Per-key direct RGB: `40 <n> (hid, r, g, b) × n`, zero padded. Uses the default HID usage
+/// of each LED key in the supplied order. Colour persistence and treatment of omitted keys
+/// still need a hardware check.
+pub fn rgb_direct(colours: &[(Key, Rgb)]) -> Result<Feature, String> {
+    if colours.len() > MAX_RGB_KEYS {
+        return Err(format!(
+            "{} RGB entries, at most {MAX_RGB_KEYS} fit in one report",
+            colours.len()
+        ));
+    }
+    let mut r = [0u8; FEATURE_LEN];
+    r[..2].copy_from_slice(&[CMD_RGB_DIRECT, colours.len() as u8]);
+    for (entry, (key, rgb)) in r[2..].as_chunks_mut::<4>().0.iter_mut().zip(colours) {
+        *entry = [key.default_hid(), rgb.r, rgb.g, rgb.b];
+    }
+    validate_feature(&r)?;
+    Ok(r)
+}
+
+/// Clear direct RGB and return to onboard lighting: `41`. Its reply is undocumented.
+pub fn rgb_clear() -> Output {
+    output(&[CMD_RGB_CLEAR])
+}
+
 /// Whether an output report may be sent, byte for byte in shape: `90 00`, `F2 00`, `F5 00`,
-/// `B2 <0..=4>`, `34 00`, all zero after that. `34 01` can be built but is refused here until a
+/// `B2 <0..=4>`, `34 00`, `1F 82`, `41`, all zero after that. `34 01` is refused here until a
 /// capture shows what it does. The HID transport calls this
 /// on every report before it reaches the device, so nothing else can be sent even by code that
 /// bypasses the builders.
 pub fn validate_output(r: &Output) -> Result<(), String> {
     let shape_ok = match (r[0], r[1]) {
-        (CMD_FW_VERSION | CMD_READ_LAYOUT | CMD_READ_REGION, 0x00) => true,
+        (CMD_FW_VERSION | CMD_READ_LAYOUT | CMD_READ_REGION | CMD_RGB_CLEAR, 0x00) => true,
         (CMD_LOAD_PROFILE, idx) => idx <= 4,
         (CMD_SET_VOLATILE, v) => v == 0,
+        (CMD_OLED, OLED_STOP_DIRECT_WRITE) => true,
         _ => false,
     };
     if !shape_ok || r[2..].iter().any(|&b| b != 0) {
@@ -145,8 +211,9 @@ pub fn validate_output(r: &Output) -> Result<(), String> {
 }
 
 /// Whether a feature report is one this module builds: a profile-slot flash read
-/// (`83 01 <80..=84> f401 <offset, multiple of 500, < 12500>`) or a main-layer live actuation
-/// report (`38 61 44 00`, the 68 analog keys in order with thresholds from the level table).
+/// (`83 01 <80..=84> f401 <offset, multiple of 500, < 12500>`), main-layer live actuation
+/// (`38 61 44 00`, all 68 keys and table thresholds), a direct OLED frame (`1F 81`), or direct
+/// RGB (`40`, one or more distinct LED keys).
 /// Everything after the payload must be zero. Called by the HID transport, like
 /// [`validate_output`].
 pub fn validate_feature(r: &Feature) -> Result<(), String> {
@@ -188,6 +255,24 @@ pub fn validate_feature(r: &Feature) -> Result<(), String> {
             }
             4 + 3 * NUM_ANALOG_KEYS
         }
+        (CMD_OLED, OLED_DIRECT_WRITE) => 2 + FRAME_LEN,
+        (CMD_RGB_DIRECT, n) => {
+            if !(1..=MAX_RGB_KEYS).contains(&usize::from(n)) {
+                return refuse("RGB key count");
+            }
+            let end = 2 + 4 * usize::from(n);
+            let mut seen = [false; 256];
+            for entry in r[2..end].as_chunks::<4>().0 {
+                let hid = entry[0];
+                if !Key::from_hid(hid).is_some_and(|key| !key.is_oled_key()) {
+                    return refuse("RGB entry does not address an LED key");
+                }
+                if std::mem::replace(&mut seen[usize::from(hid)], true) {
+                    return refuse("duplicate RGB key");
+                }
+            }
+            end
+        }
         _ => return refuse("command"),
     };
     if r[end..].iter().any(|&b| b != 0) {
@@ -201,6 +286,8 @@ pub fn validate_feature(r: &Feature) -> Result<(), String> {
 pub enum ReplyError {
     /// The reply echoes a different command.
     WrongCommand { expected: u8, got: u8 },
+    /// The reply echoes a different sub-command.
+    WrongSubcommand { expected: u8, got: u8 },
     /// The keyboard reported an error (non-zero status byte).
     Status { command: u8, status: u8 },
 }
@@ -210,6 +297,9 @@ impl fmt::Display for ReplyError {
         match self {
             ReplyError::WrongCommand { expected, got } => {
                 write!(f, "reply to command {got:02x}, expected {expected:02x}")
+            }
+            ReplyError::WrongSubcommand { expected, got } => {
+                write!(f, "reply to sub-command {got:02x}, expected {expected:02x}")
             }
             ReplyError::Status { command, status } => {
                 write!(
@@ -272,6 +362,18 @@ pub fn parse_set_volatile(reply: &Output) -> Result<(), ReplyError> {
     check(reply, CMD_SET_VOLATILE)
 }
 
+/// Reply to [`oled_stop_direct_write`]: `1F 00 82`, with status before the sub-command echo.
+pub fn parse_oled_stop_direct_write(reply: &Output) -> Result<(), ReplyError> {
+    check(reply, CMD_OLED)?;
+    if reply[2] != OLED_STOP_DIRECT_WRITE {
+        return Err(ReplyError::WrongSubcommand {
+            expected: OLED_STOP_DIRECT_WRITE,
+            got: reply[2],
+        });
+    }
+    Ok(())
+}
+
 /// The 500 data bytes of a flash-read reply (`83 00 <data>`).
 pub fn parse_flash_read(reply: &Feature) -> Result<&[u8], ReplyError> {
     check(reply, CMD_FLASH_READ)?;
@@ -332,7 +434,6 @@ mod tests {
     }
 
     use crate::actuation::Level;
-    use crate::keys::Key;
 
     /// Batch2 capture frames 25 and 121 (GG, live actuation before each save), first 208 bytes;
     /// the remaining 436 bytes are zero. "zoo" at the time: every key 1.8 mm, the seven
@@ -379,6 +480,24 @@ mod tests {
         assert_eq!(parse_load_profile(&output(&hex("b20001"))), Ok(1));
         assert_eq!(parse_set_volatile(&output(&hex("3400"))), Ok(()));
         assert_eq!(
+            parse_oled_stop_direct_write(&output(&hex("1f0082"))),
+            Ok(())
+        );
+        assert_eq!(
+            parse_oled_stop_direct_write(&output(&hex("1f0081"))),
+            Err(ReplyError::WrongSubcommand {
+                expected: 0x82,
+                got: 0x81
+            })
+        );
+        assert_eq!(
+            parse_oled_stop_direct_write(&output(&hex("1f8282"))),
+            Err(ReplyError::Status {
+                command: 0x1F,
+                status: 0x82
+            })
+        );
+        assert_eq!(
             parse_load_profile(&output(&hex("340001"))),
             Err(ReplyError::WrongCommand {
                 expected: 0xB2,
@@ -394,6 +513,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rgb_report_can_address_every_led() {
+        let rgb = Rgb {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+        };
+        let all: Vec<_> = Key::all()
+            .filter(|k| !k.is_oled_key())
+            .map(|key| (key, rgb))
+            .collect();
+        let report = rgb_direct(&all).unwrap();
+        assert_eq!(report[..2], [0x40, 91]);
+        for (wire, (key, _)) in report[2..366].as_chunks::<4>().0.iter().zip(all) {
+            assert_eq!(*wire, [key.default_hid(), rgb.r, rgb.g, rgb.b]);
+        }
+        assert!(report[366..].iter().all(|&b| b == 0));
+    }
+
     /// One report of every kind this module can build.
     fn every_builder() -> Vec<Vec<u8>> {
         let mut v: Vec<Vec<u8>> = vec![
@@ -403,6 +541,12 @@ mod tests {
             set_volatile(false).to_vec(),
             live_actuation(&ActuationTable::uniform(Level::MIN)).to_vec(),
             live_actuation(&ActuationTable::uniform(Level::MAX)).to_vec(),
+            oled_direct_write(&Frame::blank()).to_vec(),
+            oled_stop_direct_write().to_vec(),
+            rgb_direct(&[(Key::from_name("A").unwrap(), Rgb { r: 255, g: 0, b: 0 })])
+                .unwrap()
+                .to_vec(),
+            rgb_clear().to_vec(),
         ];
         for s in Slot::ALL {
             v.push(load_profile(s).to_vec());
@@ -414,7 +558,7 @@ mod tests {
     #[test]
     fn builds_only_allowed_commands() {
         // Allow-list: exactly these command bytes, and `38` only with sub-command `61`.
-        const ALLOWED: &[u8] = &[0x83, 0x90, 0xF2, 0xF5, 0xB2, 0x34, 0x38];
+        const ALLOWED: &[u8] = &[0x83, 0x90, 0xF2, 0xF5, 0xB2, 0x34, 0x38, 0x1F, 0x40, 0x41];
         let mut built: Vec<u8> = BUILT_COMMANDS.to_vec();
         built.sort_unstable();
         let mut allowed = ALLOWED.to_vec();
@@ -462,15 +606,15 @@ mod tests {
     fn validators_refuse_dangerous_and_malformed_reports() {
         // Output: erase (even of a slot), region write, unknown commands, out-of-range args.
         for bad in [
-            "020181", "020102", "75", "7501", "b205", "b2ff", "3401", "3402", "9001", "41", "1f82",
-            "b101", "0090",
+            "020181", "020102", "75", "7501", "b205", "b2ff", "3401", "3402", "9001", "4101",
+            "410001", "1f81", "1f83", "1f8201", "b101", "0090",
         ] {
             assert!(validate_output(&output(&hex(bad))).is_err(), "{bad}");
         }
         // Trailing junk after an allowed command.
         assert!(validate_output(&output(&hex("b20100ff"))).is_err());
         // Feature: flash write, firmware file read, wrong fs, bad chunk, other 38 sub-commands,
-        // second-actuation layer, bad key order / thresholds, junk padding, OLED / RGB direct.
+        // second-actuation layer, bad key order / thresholds, malformed OLED / RGB direct.
         let mut bad: Vec<Feature> = vec![
             feature("030181f40100000000"),
             feature("830102f40100000000"),
@@ -480,8 +624,16 @@ mod tests {
             feature("830180f401d0300000"),
             feature("830180f40101000000"),
             feature("3862440004"),
-            feature("40010400ff00"),
-            feature("1f81ff"),
+            feature("388300"),
+            feature("1f82"),
+            feature("1f83"),
+            feature("41"),
+            feature("40"),
+            feature("40a1"),
+            feature("4001"),
+            feature("4001ff000000"),
+            feature("400204ff0000040000ff"),
+            feature("40010400ff0001"),
         ];
         let mut layer2 = feature(FRAME_25);
         layer2[3] = 2;
@@ -495,7 +647,17 @@ mod tests {
         padding[643] = 1;
         let mut count = feature(FRAME_25);
         count[2] = 1;
-        bad.extend([layer2, order, thresholds, legacy, padding, count]);
+        let mut oled_padding = oled_direct_write(&Frame::blank());
+        oled_padding[642] = 1;
+        bad.extend([
+            layer2,
+            order,
+            thresholds,
+            legacy,
+            padding,
+            count,
+            oled_padding,
+        ]);
         for (i, r) in bad.iter().enumerate() {
             assert!(validate_feature(r).is_err(), "case {i}: {:02x?}", &r[..8]);
         }

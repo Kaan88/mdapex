@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use mdapex_device::mock::Sent;
 use mdapex_device::{Error, Keyboard, LiveKeyboard, MockTransport, Pacing};
 use mdapex_proto::actuation::{ActuationTable, Level};
-use mdapex_proto::command::{READ_ONLY_COMMANDS, ReplyError};
+use mdapex_proto::command::{FEATURE_LEN, READ_ONLY_COMMANDS, ReplyError, Rgb};
 use mdapex_proto::flash::Slot;
 use mdapex_proto::keys::Key;
+use mdapex_proto::oled::Frame;
 use mdapex_proto::profile::Profile;
 
 fn kb(t: MockTransport) -> Keyboard<MockTransport> {
@@ -196,8 +197,7 @@ fn gate_refuses_unknown_firmware() {
 
 #[test]
 fn gate_rechecks_before_every_command() {
-    // A session opened while nothing ran; the probe then sees GG: no state-changing report is
-    // sent by any of the three commands.
+    // A session opened while nothing ran; the probe then sees GG before any write.
     static CALLS: AtomicU32 = AtomicU32::new(0);
     fn gg_after_first_check() -> Option<Vec<String>> {
         if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -221,10 +221,97 @@ fn gate_rechecks_before_every_command() {
         k.load_profile(Slot::Slot1),
         Err(Error::SteelSeriesRunning(_))
     ));
+    let red_a = (Key::from_name("A").unwrap(), Rgb { r: 255, g: 0, b: 0 });
+    assert!(matches!(
+        k.set_live_oled(&Frame::blank()),
+        Err(Error::SteelSeriesRunning(_))
+    ));
+    assert!(matches!(
+        k.restore_oled(),
+        Err(Error::SteelSeriesRunning(_))
+    ));
+    assert!(matches!(
+        k.set_live_rgb(&[red_a]),
+        Err(Error::SteelSeriesRunning(_))
+    ));
+    assert!(matches!(k.clear_rgb(), Err(Error::SteelSeriesRunning(_))));
     let t = k.into_keyboard().into_transport();
     let cmds = sent_commands(&t);
     assert!(cmds.iter().all(|c| [0x90, 0x83].contains(c)), "{cmds:02x?}");
     assert_eq!(t.active, 1);
+}
+
+#[test]
+fn direct_oled_and_rgb_send_exact_reports() {
+    let mut k = live(MockTransport::valid_profiles());
+    let mut frame = Frame::blank();
+    frame.set(0, 0, true);
+    frame.set(127, 39, true);
+    k.set_live_oled(&frame).unwrap();
+    assert_eq!(k.restore_oled().unwrap(), reply(&[0x1F, 0x00, 0x82]));
+
+    let a = Key::from_name("A").unwrap();
+    let esc = Key::from_name("Esc").unwrap();
+    k.set_live_rgb(&[
+        (
+            a,
+            Rgb {
+                r: 0xFF,
+                g: 0x80,
+                b: 0x01,
+            },
+        ),
+        (
+            esc,
+            Rgb {
+                r: 0,
+                g: 0,
+                b: 0xFF,
+            },
+        ),
+    ])
+    .unwrap();
+    assert_eq!(k.clear_rgb().unwrap(), reply(&[0x41, 0x00])); // Mock's provisional reply.
+
+    let mut oled = [0; FEATURE_LEN];
+    oled[..3].copy_from_slice(&[0x1F, 0x81, 0x80]);
+    oled[641] = 0x01;
+    let mut rgb = [0; FEATURE_LEN];
+    rgb[..10].copy_from_slice(&[0x40, 2, 0x04, 0xFF, 0x80, 0x01, 0x29, 0, 0, 0xFF]);
+    let firmware = Sent::Output(reply(&[0x90]));
+    let transport = k.into_keyboard().into_transport();
+    assert_eq!(
+        transport.sent(),
+        &[
+            firmware.clone(), // Opening the guarded session.
+            Sent::SetFeature(Box::new(oled)),
+            firmware.clone(),
+            Sent::Output(reply(&[0x1F, 0x82])),
+            Sent::SetFeature(Box::new(rgb)),
+            firmware,
+            Sent::Output(reply(&[0x41])),
+        ]
+    );
+    let original = MockTransport::valid_profiles();
+    for slot in Slot::ALL {
+        assert_eq!(transport.slot(slot), original.slot(slot));
+    }
+}
+
+#[test]
+fn display_output_errors_are_reported_as_maybe_sent() {
+    let mut k = live(MockTransport::synthetic());
+    k.reader().transport_mut().fail_command = Some((0x1F, 2));
+    assert!(matches!(
+        k.restore_oled(),
+        Err(Error::MaybeSent { cause, .. })
+            if matches!(*cause, Error::Reply(ReplyError::Status { command: 0x1F, status: 2 }))
+    ));
+    k.reader().transport_mut().drop_next_reply = true;
+    assert!(matches!(
+        k.clear_rgb(),
+        Err(Error::MaybeSent { cause, .. }) if matches!(*cause, Error::Timeout { command: 0x41 })
+    ));
 }
 
 #[test]

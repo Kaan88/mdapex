@@ -1,7 +1,10 @@
 //! `mdapex live`: volatile (RAM-only) commands. Without `--write` nothing changes on the keyboard:
 //! the report that would be sent is printed (a dry run, which may still *read* a slot).
 
+mod display;
+
 use clap::Subcommand;
+use mdapex_device::{LiveKeyboard, Transport};
 use mdapex_proto::actuation::{ActuationTable, Level};
 use mdapex_proto::command;
 use mdapex_proto::flash::Slot;
@@ -39,6 +42,8 @@ pub enum Action {
         #[arg(long)]
         mm: String,
     },
+    #[command(flatten)]
+    Display(display::Action),
 }
 
 fn slot(n: u8) -> Slot {
@@ -121,10 +126,18 @@ fn read_profile(
 }
 
 pub fn run(write: bool, action: Action) -> Result<()> {
+    run_with(write, action, crate::open_live)
+}
+
+fn run_with<T: Transport>(
+    write: bool,
+    action: Action,
+    open_live: impl FnOnce() -> Result<LiveKeyboard<T>>,
+) -> Result<()> {
     if !write {
-        return dry_run(action);
+        return dry_run::<T>(action);
     }
-    let mut kb = crate::open_live()?;
+    let mut kb = open_live()?;
     eprintln!(
         "firmware {} (supported); no SteelSeries process running",
         kb.firmware()
@@ -161,11 +174,12 @@ pub fn run(write: bool, action: Action) -> Result<()> {
                 "RAM only: `mdapex live --write reload --active-slot {n}` restores the stored depths"
             );
         }
+        Action::Display(action) => action.run(Some(&mut kb))?,
     }
     Ok(())
 }
 
-fn dry_run(action: Action) -> Result<()> {
+fn dry_run<T: Transport>(action: Action) -> Result<()> {
     eprintln!("dry run (no --write): nothing is sent that changes the keyboard");
     match action {
         Action::Reload { active_slot: n } => {
@@ -196,6 +210,7 @@ fn dry_run(action: Action) -> Result<()> {
                 println!("  {}", hex(line));
             }
         }
+        Action::Display(action) => action.run::<T>(None)?,
     }
     Ok(())
 }
@@ -203,6 +218,9 @@ fn dry_run(action: Action) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Cli, Command};
+    use clap::Parser;
+    use mdapex_device::MockTransport;
 
     #[test]
     fn mm_parsing_is_strict() {
@@ -221,5 +239,42 @@ mod tests {
         assert!(analog_key("Esc").is_err());
         assert!(analog_key("F1").is_err());
         assert!(analog_key("zz").is_err());
+    }
+
+    #[test]
+    fn display_commands_without_write_never_open_the_keyboard() {
+        let path = std::env::temp_dir().join(format!("mdapex-dry-run-{}.png", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut encoder = png::Encoder::new(file, 1, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut png = encoder.write_header().unwrap();
+        png.write_image_data(&[255]).unwrap();
+        png.finish().unwrap();
+
+        let path_arg = path.to_str().unwrap();
+        let args: &[&[&str]] = &[
+            &["oled-test"],
+            &["oled-test", "--lsb-first"],
+            &["oled-image", path_arg, "--dither"],
+            &["oled-restore"],
+            &["rgb-key", "A", "fF0080"],
+            &["rgb-clear"],
+        ];
+        for &args in args {
+            let cli =
+                Cli::try_parse_from(["mdapex", "live"].into_iter().chain(args.iter().copied()))
+                    .unwrap();
+            let Command::Live { write, action } = cli.command else {
+                panic!("expected live")
+            };
+            assert!(!write);
+            run_with::<MockTransport>(write, action, || panic!("dry run invoked the live opener"))
+                .unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

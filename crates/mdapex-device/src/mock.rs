@@ -2,7 +2,8 @@
 //!
 //! It answers `90`, `F2`, `F5` on the output/input path and `83` flash reads on the feature path;
 //! of the volatile commands it models `B2 <0..=4>` (switches the active slot, drops live
-//! changes), `34 <0|1>` and the `38 61` live actuation report. Every report first goes through
+//! changes), `34 <0|1>` and the `38 61` live actuation report. It records OLED and RGB direct
+//! reports and answers their output commands. Every report first goes through
 //! the same allow-list validators as the HID transport ([`command::validate_output`],
 //! [`command::validate_feature`]); the mock **refuses everything else**, and records every report, so tests can
 //! prove a session sent nothing but what it should. Fault injection: stale input queued before a
@@ -265,6 +266,8 @@ impl MockTransport {
                 }
                 reply(&[0x34, status])
             }
+            (0x1F, 0x82) => reply(&[0x1F, status, 0x82]),
+            (0x41, 0x00) => reply(&[0x41, status]), // Placeholder based on common output framing.
             _ => {
                 return Err(Error::Hid(format!(
                     "mock: refuses output report {:02x?}",
@@ -364,16 +367,16 @@ impl Transport for MockTransport {
             }
             return Ok(());
         }
-        if report[0] == 0x38 {
-            self.live_actuation = Some(Box::new(*report));
-            return Ok(());
+        match report[0] {
+            0x38 => self.live_actuation = Some(Box::new(*report)),
+            0x1F | 0x40 => {} // Record the wire report without assuming a hardware effect.
+            0x83 => {
+                let offset =
+                    u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
+                self.pending_read = Some((Self::slot_of_file(report[2]), offset));
+            }
+            _ => unreachable!("validated feature report"),
         }
-        let offset = u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
-        let slot = Slot::ALL
-            .into_iter()
-            .find(|s| *s as u8 == report[2])
-            .expect("validated");
-        self.pending_read = Some((slot, offset));
         Ok(())
     }
 

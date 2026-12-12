@@ -14,3 +14,4 @@ path = "src/main.rs"
 mdapex-proto.workspace = true
 mdapex-device.workspace = true
 clap.workspace = true
+png = "0.18"

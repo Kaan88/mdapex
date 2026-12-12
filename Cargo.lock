@@ -1340,6 +1340,7 @@ dependencies = [
  "clap",
  "mdapex-device",
  "mdapex-proto",
+ "png",
 ]
 
 [[package]]
