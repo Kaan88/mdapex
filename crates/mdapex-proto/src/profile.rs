@@ -273,6 +273,17 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
+/// The rule of [`Profile::set_name`]: 1..=23 printable ASCII characters. The pre-flight check
+/// holds a changed name to the same rule.
+pub(crate) fn name_ok(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= 23 && name.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+/// The rule of [`Profile::set_remap`]: keyboard-page usages 0x04..=0xE7.
+pub(crate) fn key_code_ok(code: u8) -> bool {
+    (0x04..=0xE7).contains(&code)
+}
+
 impl Profile {
     fn view_mut(&mut self) -> &mut ProfileV8 {
         ProfileV8::mut_from_bytes(&mut self.bytes[..]).expect("size checked at compile time")
@@ -287,8 +298,7 @@ impl Profile {
     /// Set the profile name: 1..=23 printable ASCII characters, zero padded, as GG writes it.
     /// Touches bytes 4..28 and the CRC.
     pub fn set_name(&mut self, name: &str) -> Result<(), EditError> {
-        let ok = !name.is_empty() && name.len() <= 23 && name.bytes().all(|b| (0x20..=0x7E).contains(&b));
-        if !ok {
+        if !name_ok(name.as_bytes()) {
             return Err(EditError::Name(name.into()));
         }
         let mut raw = [0u8; 24];
@@ -309,7 +319,7 @@ impl Profile {
         if key.is_oled_key() || key.default_hid() > 0xE7 {
             return Err(EditError::FixedKey(key));
         }
-        if !(0x04..=0xE7).contains(&code) {
+        if !key_code_ok(code) {
             return Err(EditError::KeyCode(code));
         }
         self.view_mut().button_mappings[key.index()] = Mapping { function: FUNCTION_KEY, key_codes: [code, 0, 0, 0] };
