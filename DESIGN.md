@@ -1,7 +1,7 @@
 # Design: a Rust replacement for SteelSeries GG (Apex Pro TKL 2022, 1038:1628, Windows 11)
 
 Status (2026-12-13): M0 through M4 and the read-only start of M7 are built. M3b passed on
-hardware. M4 code is ready, not yet run on hardware. See sections 4 and 8 and README
+hardware. M4 awaits hardware verification. See sections 4 and 8 and README
 "Next on the PC". Read `REVIEW.md` first. This design assumes its
 corrections (100 mapping entries, request/reply on every output report, `90` = firmware version,
 the file-id danger).
@@ -83,16 +83,14 @@ the slot index.
 ## 3. HID on Windows
 
 ### Crate choice
-**`hidapi` 2.x with the `windows-native` feature**, behind the `Transport` trait.
+Read and volatile sessions use **`hidapi` 2.x with `windows-native`**. Flash sessions share
+its discovery and use a Windows-specific report sink behind the same checked HID adapter.
 
 - `windows-native` is a pure-Rust backend over `HidD_*` / `SetupDi*`: no C build, no vendored
   hidapi DLL. It reports `usage_page`, `usage` and `interface_number` per top-level collection,
   which is exactly the selection key needed.
-- Rejected: `nusb` / `rusb` (need WinUSB bound to the interface; replacing the HID driver on a
-  keyboard is a non-starter), `async-hid` (async runtime for a device that is strictly
-  request/reply, younger), raw `windows-sys` calls written by hand (about 300 lines of unsafe;
-  keep as the fallback if hidapi misbehaves with the 645-byte feature report, since the trait
-  makes the swap local).
+- The flash sink uses overlapped Windows HID I/O so it can request cancellation and observe
+  completion before releasing buffers. It keeps the Windows HID class driver bound.
 - `hidapi` is a Windows-only dependency: off Windows the device crate builds with the mock
   transport only (for tests and CI), and its process check fails closed, so writes refuse.
 
@@ -104,28 +102,36 @@ separately and read-only (section 9.4). If PID `0x1629` is present, report "keyb
 bootloader mode" and exit; there is no code path that opens it.
 
 ### Report sizes and report ID 0
-- Output: buffer of **65** bytes, `buf[0] = 0`, then 64 payload bytes. The hidapi 2.6.7
-  Windows native `send_output_report()` calls synchronous `HidD_SetOutputReport`, matching GG's
-  control SET_REPORT. The native overlapped `write()` path can time out with an operation
-  pending and is excluded from mdapex output.
-- Reply: `read_timeout()` into 65 bytes. On Windows hidapi strips report ID zero from
-  unnumbered replies. Ordinary commands discard and record bounded stray input. An erase
-  or `B1` exchange refuses queued, malformed or unrelated input. The send boundary checks
-  the queue again after the SteelSeries probe.
-- Feature: buffer of **645** bytes, `buf[0] = 0`, always the full length (Windows rejects short
-  feature buffers) -> `send_feature_report()`. Read: `get_feature_report()` with `buf[0] = 0`.
-- At open, compare the collection's `FeatureReportByteLength` (645) and
-  `OutputReportByteLength` / `InputReportByteLength` (65) where the backend exposes them; if it
-  does not, the first `90` round trip is the check.
+- Generic output uses the previously verified hidapi `write()` path with a **65-byte** buffer
+  and report ID `00`. Any write error or short transfer drops the native handle immediately
+  and makes further I/O on that session fail. In hidapi 2.6.7 `send_output_report()` passes the
+  **feature-sized** buffer to `HidD_SetOutputReport`, so it is excluded.
+- Flash requires HidP caps **65 input / 65 output / 645 feature** on the opened configuration
+  collection. Output and input use overlapped `WriteFile` and `ReadFile`, with ID `00` as the
+  first byte. Feature SET uses overlapped `DeviceIoControl(IOCTL_HID_SET_FEATURE)` with the
+  **645-byte input** buffer. Feature GET uses `IOCTL_HID_GET_FEATURE` with the **645-byte
+  output** buffer and ID `00`. Unnumbered Windows feature GET can count the 644 data bytes
+  while retaining the ID in the buffer.
+- The report ID is a Windows buffer byte. GG's captured control transfers carry **64 output**
+  or **644 feature** payload bytes on USB. Generic input via hidapi strips ID zero. The
+  exclusive flash sink validates the ID and host report size.
+- Flash exchanges refuse queued, malformed or unrelated input. Output and chunk sends
+  check the queue after the SteelSeries probe. Ordinary shared sessions continue to discard
+  and record bounded stray input.
 
 ### Pacing and timeouts (from the descriptor's HIDCONFIG and the capture)
 - 15 ms between feature reports during flash I/O (GG: 13 configured, ~16 observed).
 - Erase reply: wait up to 5000 ms (observed 130 ms). Other replies: 500 ms.
 - A quiet observation lasts at least 1 s before each erase, or 2 s for explicit recovery.
   Any input in that window refuses the erase. It is evidence of a quiet interface.
-- Reply deadlines start after the control send returns. The backend exposes no caller
-  deadline for output SET, feature SET, feature GET, or device open/close. Closing a HID
-  handle can wait on cancellation of pending input. The read loop uses timed waits.
+- Each exclusive output or feature operation has a 1 s completion deadline. Input uses
+  the remaining reply or silence budget. Timeout requests `CancelIoEx` on the particular
+  operation and joins completion with `GetOverlappedResult(bWait=TRUE)`. A completion that
+  races timeout remains ambiguous. A confirmed canceled input poll supplies no input.
+- There is no safe caller deadline for the cancellation join, native I/O submission if
+  the kernel stalls, handle close, or pre-erase enumeration, open and caps query. Buffers
+  remain owned until cancellation has settled. Shared hidapi feature operations retain
+  their backend behavior without caller deadlines.
 - 10 ms between ordinary commands. Live OLED frames: at most 10 per second.
 - One thread owns the handle. No concurrent access, ever.
 
@@ -187,15 +193,17 @@ Layered so that no single bug reaches flash.
 2. **Identity gate at open.** Require one configuration collection with the supported VID/PID,
    usage page and interface number, then identify it via `90`. M4 flash requires firmware `1.19.7`.
 3. **Exclusivity.** `Local\mdapex-keyboard` excludes other mdapex configuration sessions,
-   including CLI and GUI readers, for the life of the HID handle. External HID clients
-   must be closed by the operator. Every mutating report rechecks SteelSeries immediately
-   before the HID sink. The process snapshot has a 500 ms caller deadline. Presence,
+   including CLI and GUI readers. The flash configuration handle opens with
+   `GENERIC_READ | GENERIC_WRITE`, `FILE_FLAG_OVERLAPPED` and share mode zero. A competing
+   client with a report handle causes refusal. Close all other HID clients before testing.
+   Every mutating report rechecks SteelSeries with a 500 ms caller deadline. Presence,
    timeout or an unavailable process list refuses the send, including during recovery.
 4. **Write source.** Identity starts with the exact bytes read from the requested slot in
    the same session. The library also supports declared profile edits against the last
    verified bytes in the session. Explicit restore starts with that slot in an original
-   verified backup. A fresh device identification (`90`, `F2`, `F5`) and byte comparison of
-   the four peers must match the backup. The target read is diagnostic and can fail.
+   verified backup pinned when the recovery session opens. A fresh device identification
+   (`90`, `F2`, `F5`), unit identifier and four peer images must match the backup.
+   The target read can fail. Recovery skips erase if all five current images already match.
 5. **Backup before any flash write.** Read all five slots, store the blobs in
    `%APPDATA%\mdapex\backups\<UTC timestamp>\slot<n>.bin` and write `manifest.txt` last. Each
    file is created without overwriting existing files, synced and read back. The entire
@@ -203,33 +211,39 @@ Layered so that no single bug reaches flash.
    snapshot preserves raw images that fail profile parsing. After a verified edit or
    restore, a later mutation checkpoints the last verified set of slot images when it
    differs from the current rollback backup. Explicit recovery can use the supplied
-   verified backup when the damaged target is unreadable.
+   verified backup when the damaged target is unreadable. New manifests record the USB serial
+   or, when absent, the Windows configuration interface instance path. A missing or different
+   unit identifier refuses identity and recovery.
 6. **Pre-flight on the intended blob.** Require CRC, schemas and FF padding. An identity or
    restore must reproduce all 12500 bytes of its source. Library edits pass the declared
    field ranges to the pre-flight change check. The CLI prints the exact command headers,
    report lengths, padding and per-chunk data CRCs before sending.
 7. **Explicit consent.** `mdapex flash identity --slot N` reads the keyboard, verifies the backup
-   and previews the write. Identity mutation requires
+   and previews the write, recording the selected slot and absolute folder in a sidecar.
+   Identity mutation requires
    `mdapex flash --write identity --slot N --baseline <dry-run-folder>`. All five fresh images
-   must match the baseline byte for byte. Explicit recovery requires
+   must match the baseline byte for byte, and the preview sidecar must name that slot and
+   folder. Explicit recovery requires
    `mdapex flash --write restore --slot N --from <backup-folder>`. The CLI prints and flushes
    the exact restore command before execution.
 8. **The write itself.** Send `02 01 <file>` and allow 5 s for `02 00`, then send 25 chunks of
    500 bytes at least 15 ms apart. Send `B1 <index>`, require `B1 00` and record reply bytes
    2 and 3. Read the target back with `83`, then reread all five slots and compare every byte
    with the intended target and the four expected images. The sweep visits every slot even
-   after a mismatch. For library edits, only a current active-slot assertion naming the
+   after a byte mismatch. A transport fault can terminate the sweep. For library edits,
+   only a current active-slot assertion naming the
    written slot allows both `B2` and `34 00` after verification. A follow-up failure leaves
    the verified flash image in place. M4 CLI identity and restore end at verification.
-9. **Recovery.** An ambiguous erase or `B1` outcome, or uncertain delivery of a chunk,
-   stops automatic mutation. Replies have no transaction identifier. Operator-directed
+9. **Recovery.** An ambiguous erase or `B1` outcome, an I/O deadline, uncertain delivery,
+   unexpected input or evidence of a competing client after erase stops automatic mutation.
+   The writer closes the exclusive handle after pending I/O settles. Operator-directed
    recovery uses a new session after reconnect and review, a successful `90` and matching
    device metadata, four exact peer images and 2 s of interface quiet before erase.
    A known-unsent chunk or failed target read-back after successful `B1` can trigger up to
    two retries of the intended image, then up to two attempts at restoring the last verified
    target image. Before any additional erase the writer reads **all four** peers and requires
    exact matches. A peer discrepancy or read failure stops the session and retains all
-   earlier diagnostics. The session stays read-only after terminal failure or automatic
+   earlier diagnostics. The session stays stopped after terminal failure or automatic
    restore. Explicit recovery allows up to two total attempts for unambiguous failures.
 10. **Flash wear.** Tweaking uses live commands (volatile); saving is a separate, explicit act.
     The GUI never saves on a slider drag.
@@ -348,7 +362,7 @@ passes; nothing in a later step is attempted before.
 | **M2** | Read all five slots with `83`; `apexctl backup` | 125 feature set/get pairs, read-only | Every slot passes CRC and schema checks; slot 1 equals C1's blob (and `batch2 save1` if untouched since); two consecutive backups are identical |
 | **M3** | Volatile, no flash: `B2 <active>` (reload), `34`, live actuation `38 61` layer 0 | commands GG was captured sending | Key A actuates at the new depth; `B2` restores it; a re-read of all slots is unchanged |
 | **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | intended RAM only (all five slots shown unchanged), under `live --write` | Correct OLED orientation, profile image restored, one key lit and cleared, and all five slots byte-identical to the backup after OLED and after replug. *Done 2026-12-13 on firmware 1.19.7. See the [hardware result](docs/m3b-test-plan.md#result-2026-12-13).* |
-| **M4** | First flash write: **identity rewrite** of one slot through the full gate. Code ready, not yet run on hardware. | erase + 25 chunks + `B1` | Target read-back matches all 12500 bytes, all five slots match the baseline after replug, and keyboard behavior is unchanged. See the [M4 test plan](docs/m4-test-plan.md). |
+| **M4** | First flash write. **Identity rewrite** of one slot through the full gate. Hardware verification pending. | erase + 25 chunks + `B1` | Target read-back matches all 12500 bytes, all five slots match the baseline after replug, and keyboard behavior is unchanged. See the [M4 test plan](docs/m4-test-plan.md). |
 | **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
 | **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged. *Status: builders for `38 61` layer 2 and `38 62/65/66/67` exist in `mdapex-proto::pending`, not sendable until verified* |
 | **M7** | `apex-gui` on `mdshared-ui::host`: read-only first (shows what M2 reads), then editing with preview, then save with the diff sheet. *Read-only skeleton exists (`mdapex-gui`), untested on a real window; see section 7* | as the library | Same checks as the CLI; a pulled cable mid-operation is reported, not hung |

@@ -8,8 +8,8 @@ per-key RGB and the OLED.
 **M3b passed on hardware on 2026-12-13 (firmware 1.19.7).** The CLI supports read-only `info`,
 `dump`, `show`, and `verify-backup`. Hardware tests have confirmed RAM-only actuation, OLED
 direct write and restore, and single-key RGB under `mdapex live --write`. All five onboard slots
-were byte-identical after the OLED phase and after replug. **M4 code is ready and has yet to run
-on hardware.** It adds an identity rewrite and explicit restore for one onboard slot.
+were byte-identical after the OLED phase and after replug. **M4 awaits hardware verification.**
+It adds an identity rewrite and explicit restore for one onboard slot.
 It talks to the keyboard on Windows only; on Linux the workspace builds and its tests run against the mock transport.
 
 - [PROTOCOL.md](PROTOCOL.md): the USB protocol (what's confirmed by capture and what isn't yet)
@@ -39,13 +39,14 @@ operation. The OLED and RGB previews run without opening the keyboard.
 
 | Command | Effect |
 |---|---|
-| `mdapex flash identity --slot N` | Read all five slots, write and verify a local backup, and show each report in the planned identity rewrite. |
-| `mdapex flash --write identity --slot N --baseline <dry-run-folder>` | Require an exact five-slot match to the dry-run backup, rewrite slot N, and verify all five slots. |
-| `mdapex flash --write restore --slot N --from <backup-folder>` | Verify device identity and all four peer slots against the backup, then restore slot N. The target may be unreadable. |
+| `mdapex flash identity --slot N` | Open the exclusive configuration transport, read and verify all five slots, and record the dry-run slot and folder. |
+| `mdapex flash --write identity --slot N --baseline <dry-run-folder>` | Require the same previewed slot, unit identifier and five slot images, then rewrite and verify. |
+| `mdapex flash --write restore --slot N --from <backup-folder>` | Pin the backup and verify the unit plus all four peers. Skip erase if all five slots already match. The target may be unreadable. |
 
 Slots are indexed 0–4. There is no active-profile reload in the flash sequence. Use
 `mdapex live --write reload --active-slot N` separately if you intend to reload it and know
-which slot is active. Follow the [M4 hardware test plan](docs/m4-test-plan.md) for the first run.
+which slot is active. The first run requires the capture, exclusive dry run and volatile
+checks in the [M4 hardware test plan](docs/m4-test-plan.md) before erase.
 
 ## Next on the PC
 
@@ -69,12 +70,13 @@ What is left needs the keyboard, Windows or private dumps. To pick up:
 
 ## Safety
 
-Flash writes require one supported keyboard on firmware 1.19.7, the mdapex configuration
-session lock, closed SteelSeries and other HID clients, and a verified five-slot backup.
-Before erase the CLI flushes the recovery command. Ambiguous delivery or an uncertain erase
-or `B1` reply stops automatic writing. An unambiguous failure can trigger a bounded retry or
-rollback after the four peers verify. Any peer failure stops the session for investigation.
-Backups live under `%APPDATA%\mdapex\backups`.
+Flash writes require one supported keyboard on firmware 1.19.7, an exclusive configuration
+handle, and a verified five-slot backup. Backups record the USB serial or the Windows
+configuration interface instance path when serial is unavailable. Keep other HID clients
+closed. Before erase the CLI flushes the recovery command. Ambiguous delivery, an I/O
+deadline or a competing client after erase stops automatic writing. Only unambiguous
+failures can trigger bounded retries or rollback after all four peers verify. Backups live
+under `%APPDATA%\mdapex\backups`.
 
 ## Not affiliated
 
