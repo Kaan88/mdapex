@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mdapex-proto", "crates/mdapex-device", "crates/mdapex-cli"]
+members = ["crates/mdapex-proto", "crates/mdapex-device", "crates/mdapex-cli", "crates/mdapex-gui"]
 
 [workspace.package]
 version = "0.1.0"

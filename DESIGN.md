@@ -217,6 +217,17 @@ mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "<c
 Only `apex-gui` names these. For work on both sides at once, a local `[patch]` to a checkout, as
 AGENTS.md describes. No edits to the toolkit from this repository.
 
+**Status (2026-12-12): skeleton exists: read-only, untested on a real window.** `crates/mdapex-gui`
+(binary `mdapex-gui`) pins `mdshared-ui` (feature `host`) at `9d016e8`. It has the page selector,
+"Read keyboard" (F5) with the device status, the Profiles page (five slots: name, CRC ok/bad,
+active unknown) and the Actuation page as a text list of the stored level per analog key; the other
+pages say "not yet". The state is a plain model (`model.rs`, `AppState::apply(DeviceResult)`); one
+device thread (`device.rs`) holds the read-only `mdapex_device::Keyboard` behind a four-method
+`ReadOnly` trait and answers through `Proxy::send`. The window and the HID side are `cfg(windows)`;
+the model and device-thread tests run on Linux against a fake keyboard. Checked for
+`x86_64-pc-windows-gnu` (`cargo check`, clippy `-D warnings`) only: never linked, run or seen on a
+screen, never run against the keyboard.
+
 ### What the toolkit already provides, and where it is used
 
 | Need | Toolkit piece |
@@ -293,7 +304,7 @@ passes; nothing in a later step is attempted before.
 | **M4** | First flash write: **identity rewrite** of one slot (the bytes just read), full gate, read-back | erase + 25 chunks + `B1` | Read-back equals the backup; the other four slots unchanged; keyboard behaves the same. Then the smallest real change: rename, verify, rename back |
 | **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
 | **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged |
-| **M7** | `apex-gui` on `mdshared-ui::host`: read-only first (shows what M2 reads), then editing with preview, then save with the diff sheet | as the library | Same checks as the CLI; a pulled cable mid-operation is reported, not hung |
+| **M7** | `apex-gui` on `mdshared-ui::host`: read-only first (shows what M2 reads), then editing with preview, then save with the diff sheet. *Read-only skeleton exists (`mdapex-gui`), untested on a real window; see section 7* | as the library | Same checks as the CLI; a pulled cable mid-operation is reported, not hung |
 | **M8** | Tray, event collection 0xFFC1 (profile switched on the keyboard, on-keyboard actuation changes), GIF playback, RGB daemon | as above | GG stays closed for a week of normal use |
 
 M4 notes: choose the slot the user cares about least; keep GG installed until M5 is finished,
