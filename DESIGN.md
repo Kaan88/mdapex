@@ -322,7 +322,10 @@ only when the written slot is the active one the user named (loading another slo
 profiles). Tests in
 `crates/mdapex-device/tests/flash_write.rs` inject each fault (erase status, lost erase reply,
 failed chunk, chunk refused after the erase, corrupt chunk, `B1` status, failed restore, GG
-starting mid-session). The writer has no HID constructor and
+starting mid-session, a corrupt chunk only the read-back catches, stale and stray replies). A
+slot whose padding after the profile is not all `FF` is refused, and a failed `B2` / `34 00`
+after a verified write is reported as `WrittenFollowUpFailed` (the slot holds the new profile).
+The writer has no HID constructor and
 the HID allow-list still refuses `02`, `03` and `B1`; enabling them is M4, on the keyboard. Not
 yet modelled: the erase reply's real format (the mock answers `02 <status>`, not captured), GG's
 trailing `90`, and the keyboard's timing for an erase.
