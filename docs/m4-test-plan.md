@@ -34,12 +34,14 @@ sinks. Run this procedure on hardware only after an independent review of the br
 
 ## Identity write
 
-1. Run `mdapex flash --write identity --slot N` once. Record the freshly verified backup
-   folder printed by this invocation. This is the recovery folder for the attempted write.
+1. Run `mdapex flash --write identity --slot N --baseline <dry-run-folder>` once. All five
+   fresh images must match the dry-run backup byte for byte. Keep the fresh backup path
+   and exact recovery command that the tool prints and flushes before erase.
 2. Expect a successful erase reply `02 00`, 25 paced feature SETs with no replies, and
    `B1 00`. Record the two `B1` reply bytes printed by mdapex. GG saw `01 01` for slot 1.
    With a USB capture, check that the outgoing mutating sequence matches the plan and that
-   the chunks are at least 15 ms apart.
+   the chunks are at least 15 ms apart. Expect at least 1 s of configuration-interface
+   quiet before the first erase.
 3. Require a full target read-back match and a successful reread of all five slots. The
    target must still match the intended 12500 bytes, and each of the other four must
    match its fresh backup. Expect the tool to report that the active profile was not
@@ -47,37 +49,44 @@ sinks. Run this procedure on hardware only after an independent review of the br
 
 ## Hard STOP and recovery
 
-Keep the full output, the baseline and the write invocation's backup. Let mdapex finish its
-bounded recovery before taking any further action. Once an erase may have happened, a failed
-attempt can restart from erase with the same image, for up to three write attempts in total.
-If all fail, mdapex can make up to two automatic restore attempts using the original verified
-backup of the target. The write lock and SteelSeries checks apply to every attempt. When
-the command exits, review its result before any further write. Do not induce a failure on the
-keyboard.
+Keep the full output, the dry-run baseline and the write invocation's backup. Leave all other
+HID clients closed. Do not induce failures on hardware. If an attempt fails with a known-unsent
+chunk or a target read-back failure after a successful `B1`, the tool can retry from erase
+twice, then try the last verified backup up to twice. Every additional erase requires four
+exact peer matches and another quiet observation. Let the command report its outcome before
+taking any further action.
 
-If automatic restore fails, take read-only diagnostics and verify the specified pre-write
-backup. The printed command is the explicit fallback. It backs up the current state, then
-allows up to two attempts to restore the selected slot from that verified source. Example for
-slot 3 in PowerShell:
+| Failure | What happens |
+|---|---|
+| Before the first erase | The tool reports the refusal. Resolve the gate, baseline or quiet-period issue before a new run. |
+| Erase send or reply fails, times out, or has nonzero status | The erase may have happened. The tool skips the chunks and stops automatic mutation. |
+| A chunk send fails | The tool reports the byte offset. An uncertain delivery stops automatic mutation. A known-unsent refusal can trigger a verified retry. |
+| `B1` fails, times out, or has nonzero status | Automatic mutation stops. Record the reply bytes when present. |
+| Target read-back fails after `B1 00` | The tool still checks all five slots. It can retry only if all four peers verify. |
+| Any peer differs or cannot be read | The tool reports every peer failure and retains earlier diagnostics. It stops all writes. Review with read-only checks. |
+| Automatic restore verifies | The tool returns a failed identity result, reports recovery, and leaves the session read-only. |
+| Automatic restore fails or an outcome is ambiguous | The tool stops and prints the exact explicit restore command. The target may be incomplete. |
+| Process is killed, USB is unplugged, output stops mid-write, or the configuration interface is missing | Treat the outcome as ambiguous. Preserve the command printed before erase. Stop any further writes until the original process and its configuration session are gone and the device is identified again. An output or feature call may wait in the Windows driver without a caller deadline. |
+
+For operator-directed recovery after an ambiguous outcome:
+
+1. With GG and every other client closed, reconnect the same physical keyboard and run
+   `mdapex info`. Require the expected configuration interface and matching firmware, layout,
+   and region. Stop if the device is missing, in bootloader mode, or a different keyboard.
+2. Verify the original source with `mdapex verify-backup <pre-write-backup>`. If a read-only dump
+   completes, compare each of the four non-target files byte for byte against that backup. A
+   difference blocks recovery. If the target prevents a full dump, the recovery gate still
+   reads and compares all four peers before issuing erase and records the target read error.
+3. After review, run the exact command printed for the failed operation. The gate re-identifies
+   the device, verifies the source manifest and all four current peers, and requires at least
+   2 s with no input before erase. It verifies all five slots after restoring. Example for slot
+   3 in PowerShell:
 
 ```powershell
 mdapex flash --write restore --slot 3 --from 'C:\path\to\pre-write-backup'
 ```
 
-| Where it failed | Automatic behavior and operator check |
-|---|---|
-| Before the first erase | mdapex reports the refusal and exits before mutation. Resolve the pre-flight issue before considering a new run. |
-| Erase send or reply, including timeout or nonzero status | The tool records that erase may have happened and skips chunks for that attempt. The next allowed attempt starts with `02`. |
-| During the chunks | The tool records the failed byte offset. The next allowed attempt starts from erase and rewrites the whole image. |
-| At `B1` | The tool records the failure and the reply bytes when available. The next allowed attempt starts from erase. |
-| Target read-back fails or differs | The tool reports that the target did not verify. The next allowed attempt starts from erase. |
-| Another slot differs or cannot be read | The tool reports which slot failed the comparison after target read-back and stops without another erase. Take a read-only dump and investigate cross-slot behavior before authorizing any more writes. |
-| SteelSeries stays open or the process check fails during recovery | The send boundary refuses the retry or restore report. Record the failed recovery, exit SteelSeries or resolve the process check, and verify the original backup before using the explicit fallback. |
-| Automatic restore verifies | The tool reports that the original bytes were restored and verified, returns a failed identity result, and leaves the session read-only. Record the recovery. |
-| Automatic restore fails | The tool reports that the slot may be incomplete, stops writes, and prints the exact recovery command. Preserve the diagnostics. Consider the explicit fallback only after review. |
-
-If the explicit fallback also fails, preserve its output and the original verified source.
-Keep flash operations stopped pending further review.
+Keep flash operations stopped if recovery refuses or fails. Preserve the output and verified source.
 
 ## Replug and final five-slot compare
 

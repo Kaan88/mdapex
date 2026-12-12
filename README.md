@@ -40,8 +40,8 @@ operation. The OLED and RGB previews run without opening the keyboard.
 | Command | Effect |
 |---|---|
 | `mdapex flash identity --slot N` | Read all five slots, write and verify a local backup, and show each report in the planned identity rewrite. |
-| `mdapex flash --write identity --slot N` | Take a fresh backup, rewrite the same bytes to slot N, and verify all five slots. |
-| `mdapex flash --write restore --slot N --from <backup-folder>` | Back up the current state and restore slot N from a verified backup. |
+| `mdapex flash --write identity --slot N --baseline <dry-run-folder>` | Require an exact five-slot match to the dry-run backup, rewrite slot N, and verify all five slots. |
+| `mdapex flash --write restore --slot N --from <backup-folder>` | Verify device identity and all four peer slots against the backup, then restore slot N. The target may be unreadable. |
 
 Slots are indexed 0–4. There is no active-profile reload in the flash sequence. Use
 `mdapex live --write reload --active-slot N` separately if you intend to reload it and know
@@ -69,13 +69,12 @@ What is left needs the keyboard, Windows or private dumps. To pick up:
 
 ## Safety
 
-Flash writes require one supported keyboard on firmware 1.19.7, the mdapex write lock, all
-SteelSeries processes closed, and a fresh verified backup of all five slots. The writer accepts
-only profile slots and compares the full 12500-byte images after the write. After a possible
-erase, the tool can retry the same image twice, then attempt to restore the verified original
-slot backup twice through the same gate. If automatic restoration fails, the tool prints the
-explicit restore command. A difference in another slot stops the session for read-only
-investigation. Backups live under `%APPDATA%\mdapex\backups`.
+Flash writes require one supported keyboard on firmware 1.19.7, the mdapex configuration
+session lock, closed SteelSeries and other HID clients, and a verified five-slot backup.
+Before erase the CLI flushes the recovery command. Ambiguous delivery or an uncertain erase
+or `B1` reply stops automatic writing. An unambiguous failure can trigger a bounded retry or
+rollback after the four peers verify. Any peer failure stops the session for investigation.
+Backups live under `%APPDATA%\mdapex\backups`.
 
 ## Not affiliated
 

@@ -17,11 +17,17 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
 - Captured output replies arrive on interrupt IN `0x82` with the command echoed back plus a status byte (the erase reply takes about 130 ms). Live feature writes `38 61` (layer 0), `1F 81`, and `40` produced no reply on hardware.
 - Pace flash feature writes about 13–15 ms apart (GG's HIDCONFIG setting, which is host-side and not sent over USB).
 - **On the host side (hidapi 2.6, `windows-native` backend, Windows 11; verified on hardware with `mdapex`, 2026-12-06):**
-  - Output: write 65 bytes, `buf[0] = 0`, then the 64-byte payload.
+  - Output: 65 bytes, `buf[0] = 0`, then the 64-byte payload. M4 uses hidapi 2.6.7
+    `send_output_report` backed by synchronous `HidD_SetOutputReport`. GG's capture shows
+    SET_REPORT (`bRequest = 9`) on the control pipe. This mdapex send path awaits hardware verification.
   - Input (the reply): `read_timeout` returns **64** bytes with the **command echo at `buf[0]`**; the backend strips the report ID 0 that Windows puts in front.
   - Feature GET: `get_feature_report` with `buf[0] = 0` returns **645**; `buf[0]` stays 0 and the payload is `buf[1..645]`.
   - Reads (`90`, `F2`, `F5`, 125 × `83`) worked with GG, Engine and Prism running: no stale or stray input reports were seen. GG only talks to the keyboard at start-up and when saving.
-  - `windows-native` opens with `FILE_SHARE_READ | FILE_SHARE_WRITE` and exposes no exclusive open. `mdapex` refuses ambiguous configuration interfaces, holds `Local\mdapex-keyboard` for each live write session, and checks for SteelSeries processes immediately before each mutating send. The mutex coordinates mdapex writers within the Windows session. Close other programs that may have the keyboard open before running the hardware test.
+  - `windows-native` opens shared. `Local\mdapex-keyboard` excludes other mdapex configuration
+    sessions, including readers, until the handle closes. The 500 ms SteelSeries check applies
+    before each mutating send. Close all other clients before a hardware test.
+  - Reply waits are timed. The native backend exposes no caller deadline for the control output
+    and feature SET calls, feature GET, or device open and close.
 - The `06 12 …` traffic seen once a second is a **different USB device** (address 5), not the keyboard.
 - ⚠️ In `02/03/83 <fs_id> <file_id>`, the bytes are a flash filesystem id and a file id. **fs 01 / file 02 is probably the firmware image** (see the descriptor's `fw_update`). Only ever use file ids `0x80–0x84` (profile slots).
 
@@ -66,9 +72,13 @@ The M4 writer sends the first three steps through the flash gate. It allows up t
 `02 00`, requires status `00` for both output replies, and prints the two uninterpreted
 bytes from `B1`. Afterward it reads the target and then all five slots with `83`. The M4
 CLI sequence ends with verification and leaves any reload to a separate operator command.
-Retries start from erase and use the same reports and reply checks. Automatic recovery uses
-the verified original slot bytes. The library edit API can perform the separate `B2` and
-`34 00` follow-up after successful verification.
+Erase and `B1` replies lack a slot or attempt identifier. If either exchange is ambiguous,
+including timeout or nonzero status, mdapex stops automatic mutation. Erase requires at least
+1 s without input on the configuration interface, or 2 s for explicit recovery. Queued or
+unrelated input during a flash exchange is a failure. Retrying an unambiguous failure requires
+all four peer images to verify again. Automatic recovery uses the last verified target bytes.
+The library edit API can perform `B2` and `34 00` after verification, when the caller supplies
+a current active-slot assertion for the written slot.
 
 Reply framing: every reply seen is `<command> <status> <payload>` (`B1 00 01 01`, `B2 00 01`,
 `F5 00 01`, `1F 00 82`). What the payload byte means differs per command; do not assume.

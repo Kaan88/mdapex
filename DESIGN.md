@@ -104,11 +104,14 @@ separately and read-only (section 9.4). If PID `0x1629` is present, report "keyb
 bootloader mode" and exit; there is no code path that opens it.
 
 ### Report sizes and report ID 0
-- Output: buffer of **65** bytes, `buf[0] = 0`, then 64 payload bytes -> `write()`. Windows sends
-  it as SET_REPORT(Output) over the control pipe, which is what GG does.
-- Reply: `read_timeout()` into 65 bytes. With unnumbered reports hidapi on Windows is expected
-  to drop the leading zero, so the command echo should be `buf[0]`; this is from memory of
-  hidapi's behaviour, not verified, and M1 pins it down with `90`. Match the echo byte; discard and log anything else (bounded: at most 4 strays).
+- Output: buffer of **65** bytes, `buf[0] = 0`, then 64 payload bytes. The hidapi 2.6.7
+  Windows native `send_output_report()` calls synchronous `HidD_SetOutputReport`, matching GG's
+  control SET_REPORT. The native overlapped `write()` path can time out with an operation
+  pending and is excluded from mdapex output.
+- Reply: `read_timeout()` into 65 bytes. On Windows hidapi strips report ID zero from
+  unnumbered replies. Ordinary commands discard and record bounded stray input. An erase
+  or `B1` exchange refuses queued, malformed or unrelated input. The send boundary checks
+  the queue again after the SteelSeries probe.
 - Feature: buffer of **645** bytes, `buf[0] = 0`, always the full length (Windows rejects short
   feature buffers) -> `send_feature_report()`. Read: `get_feature_report()` with `buf[0] = 0`.
 - At open, compare the collection's `FeatureReportByteLength` (645) and
@@ -118,6 +121,11 @@ bootloader mode" and exit; there is no code path that opens it.
 ### Pacing and timeouts (from the descriptor's HIDCONFIG and the capture)
 - 15 ms between feature reports during flash I/O (GG: 13 configured, ~16 observed).
 - Erase reply: wait up to 5000 ms (observed 130 ms). Other replies: 500 ms.
+- A quiet observation lasts at least 1 s before each erase, or 2 s for explicit recovery.
+  Any input in that window refuses the erase. It is evidence of a quiet interface.
+- Reply deadlines start after the control send returns. The backend exposes no caller
+  deadline for output SET, feature SET, feature GET, or device open/close. Closing a HID
+  handle can wait on cancellation of pending input. The read loop uses timed waits.
 - 10 ms between ordinary commands. Live OLED frames: at most 10 per second.
 - One thread owns the handle. No concurrent access, ever.
 
@@ -178,43 +186,51 @@ Layered so that no single bug reaches flash.
    flash operation.
 2. **Identity gate at open.** Require one configuration collection with the supported VID/PID,
    usage page and interface number, then identify it via `90`. M4 flash requires firmware `1.19.7`.
-3. **Exclusivity.** `Local\mdapex-keyboard` is shared with the volatile write gate. Every mutating
-   report rechecks immediately before the HID sink that no SteelSeries process is running.
-   The gate fails closed if SteelSeries is present or the process list is unavailable. This
-   also applies to automatic recovery.
+3. **Exclusivity.** `Local\mdapex-keyboard` excludes other mdapex configuration sessions,
+   including CLI and GUI readers, for the life of the HID handle. External HID clients
+   must be closed by the operator. Every mutating report rechecks SteelSeries immediately
+   before the HID sink. The process snapshot has a 500 ms caller deadline. Presence,
+   timeout or an unavailable process list refuses the send, including during recovery.
 4. **Write source.** Identity starts with the exact bytes read from the requested slot in
    the same session. The library also supports declared profile edits against the last
-   verified bytes in the session. Explicit restore starts with that slot in a verified
-   backup for matching firmware, layout and region. Its current slot must still match
-   the fresh snapshot, which can include a blank slot left by a previous failure.
+   verified bytes in the session. Explicit restore starts with that slot in an original
+   verified backup. A fresh device identification (`90`, `F2`, `F5`) and byte comparison of
+   the four peers must match the backup. The target read is diagnostic and can fail.
 5. **Backup before any flash write.** Read all five slots, store the blobs in
    `%APPDATA%\mdapex\backups\<UTC timestamp>\slot<n>.bin` and write `manifest.txt` last. Each
    file is created without overwriting existing files, synced and read back. The entire
-   manifest and five full-file CRCs and images are verified again before each attempt. The snapshot
-   also preserves raw images that fail profile parsing.
+   manifest and five full-file CRCs and images are verified again before each attempt. The
+   snapshot preserves raw images that fail profile parsing. After a verified edit or
+   restore, a later mutation checkpoints the last verified set of slot images when it
+   differs from the current rollback backup. Explicit recovery can use the supplied
+   verified backup when the damaged target is unreadable.
 6. **Pre-flight on the intended blob.** Require CRC, schemas and FF padding. An identity or
    restore must reproduce all 12500 bytes of its source. Library edits pass the declared
    field ranges to the pre-flight change check. The CLI prints the exact command headers,
    report lengths, padding and per-chunk data CRCs before sending.
 7. **Explicit consent.** `mdapex flash identity --slot N` reads the keyboard, verifies the backup
-   and previews the write. Mutations require `mdapex flash --write identity --slot N` or
-   `mdapex flash --write restore --slot N --from <backup-folder>`.
+   and previews the write. Identity mutation requires
+   `mdapex flash --write identity --slot N --baseline <dry-run-folder>`. All five fresh images
+   must match the baseline byte for byte. Explicit recovery requires
+   `mdapex flash --write restore --slot N --from <backup-folder>`. The CLI prints and flushes
+   the exact restore command before execution.
 8. **The write itself.** Send `02 01 <file>` and allow 5 s for `02 00`, then send 25 chunks of
    500 bytes at least 15 ms apart. Send `B1 <index>`, require `B1 00` and record reply bytes
    2 and 3. Read the target back with `83`, then reread all five slots and compare every byte
-   with the intended target and the four expected images. After verification, the library
-   edit API sends `B2` only if the written slot is the active slot asserted by the caller, and
-   then sends `34 00` to clear the volatile flag. If a follow-up fails, the verified flash
-   image remains in place. M4 CLI identity and restore end at verification.
-9. **Recovery.** A refusal before the first erase sends nothing and returns immediately.
-   After an erase may have reached the device, the writer can retry the identical image twice
-   from erase. If all three attempts fail, it tries the session's verified original target
-   backup up to two times. Each attempt passes the write gate and repeats read-back. After
-   automatic recovery the session stays read-only, even if the backup was restored and
-   verified. If another slot differs or cannot be read after a verified target write, the
-   writer stops the session for read-only investigation. An explicit CLI restore is the
-   fallback if automatic restore fails. It uses the printed backup path and allows two
-   attempts with the verified source.
+   with the intended target and the four expected images. The sweep visits every slot even
+   after a mismatch. For library edits, only a current active-slot assertion naming the
+   written slot allows both `B2` and `34 00` after verification. A follow-up failure leaves
+   the verified flash image in place. M4 CLI identity and restore end at verification.
+9. **Recovery.** An ambiguous erase or `B1` outcome, or uncertain delivery of a chunk,
+   stops automatic mutation. Replies have no transaction identifier. Operator-directed
+   recovery uses a new session after reconnect and review, a successful `90` and matching
+   device metadata, four exact peer images and 2 s of interface quiet before erase.
+   A known-unsent chunk or failed target read-back after successful `B1` can trigger up to
+   two retries of the intended image, then up to two attempts at restoring the last verified
+   target image. Before any additional erase the writer reads **all four** peers and requires
+   exact matches. A peer discrepancy or read failure stops the session and retains all
+   earlier diagnostics. The session stays read-only after terminal failure or automatic
+   restore. Explicit recovery allows up to two total attempts for unambiguous failures.
 10. **Flash wear.** Tweaking uses live commands (volatile); saving is a separate, explicit act.
     The GUI never saves on a slider drag.
 
@@ -228,7 +244,8 @@ Two kinds of change, kept apart in the API:
 - **Live** (`38 61/62/65/66/67`, `36`, `35`, `3C`, `1F 81`, `40`): take effect now, lost on
   profile reload or power cycle. `34 01` marks the active profile volatile first (as GG's
   `post_deploy_onboard` does for a non-slot deploy). `B2 <active>` is the universal undo.
-- **Persistent**: the slot rewrite of section 5, followed by `B2 <idx>` and `34 00`.
+- **Persistent**: the slot rewrite of section 5. A library operation with a current
+  active-slot assertion can reload that slot and clear the volatile flag after verification.
 
 The library holds a `Draft` (a `Profile` clone plus the base it came from). Front ends edit the
 draft; `preview()` pushes the difference as live commands where one exists; `save(slot)` runs
