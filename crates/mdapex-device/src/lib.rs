@@ -7,9 +7,12 @@
 //! - [`LiveKeyboard`] (gated: no SteelSeries process running, known firmware): additionally load
 //!   slot (`B2`), volatile flag (`34`) and live actuation (`38 61`). RAM only.
 //!
+//! [`backup`] is the on-disk store of slot images (files only, no keyboard).
+//!
 //! Nothing here erases or writes flash.
 #![forbid(unsafe_code)]
 
+pub mod backup;
 mod error;
 pub mod guard;
 #[cfg(windows)]
