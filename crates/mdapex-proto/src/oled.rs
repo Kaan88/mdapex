@@ -177,21 +177,26 @@ impl Frame {
     pub fn from_luma_dithered(luma: &[u8]) -> Result<Frame, ImageError> {
         check_len(luma, PIXELS)?;
         let mut f = Frame::blank();
-        // Error carried into the current and the next row, in sixteenths, with one spare column
-        // on each side so the edges need no special case.
+        // Error carried into the current and the next row, in sixteenths of a grey level, with
+        // one spare column on each side so the edges need no special case. Values are kept in
+        // sixteenths too, and each pixel's error is split so that the four shares add up to it
+        // exactly: nothing is lost to rounding.
         let mut this_row = [0i32; WIDTH + 2];
         let mut next_row = [0i32; WIDTH + 2];
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
-                let value = (luma[y * WIDTH + x] as i32 + this_row[x + 1] / 16).clamp(0, 255);
-                let lit = value >= 128;
+                let value = (luma[y * WIDTH + x] as i32 * 16 + this_row[x + 1]).clamp(0, 255 * 16);
+                let lit = value >= 128 * 16;
                 f.set(x, y, lit);
-                let err = value - if lit { 255 } else { 0 };
-                // 7/16 to the right, 3/16 below left, 5/16 below, 1/16 below right.
-                this_row[x + 2] += err * 7;
-                next_row[x] += err * 3;
-                next_row[x + 1] += err * 5;
-                next_row[x + 2] += err;
+                let err = value - if lit { 255 * 16 } else { 0 };
+                // 7/16 to the right, 3/16 below left, 5/16 below, 1/16 below right; the share
+                // below takes whatever rounding leaves over.
+                let share = |n: i32| (err * n + 8).div_euclid(16);
+                let (right, below_left, below_right) = (share(7), share(3), share(1));
+                this_row[x + 2] += right;
+                next_row[x] += below_left;
+                next_row[x + 1] += err - right - below_left - below_right;
+                next_row[x + 2] += below_right;
             }
             this_row = next_row;
             next_row = [0; WIDTH + 2];
@@ -246,7 +251,13 @@ pub fn fit_luma(luma: &[u8], width: usize, height: usize) -> Result<Vec<u8>, Ima
     };
     let (ox, oy) = ((sw - dw) / 2, (sh - dh) / 2);
     // Source range `[start, end)` behind destination pixel `d` of `dn`, along a side of `n`.
+    // Enlarging takes the one source pixel under the centre of `d`, so that a scale that is not
+    // a whole number still repeats pixels rather than blending neighbours into grey seams.
     let span = |d: u128, dn: u128, n: u128| {
+        if dn > n {
+            let start = ((2 * d + 1) * n / (2 * dn)).min(n - 1);
+            return (start as usize, start as usize + 1);
+        }
         let start = d * n / dn;
         let end = ((d + 1) * n).div_ceil(dn).max(start + 1).min(n);
         (start as usize, end as usize)
@@ -389,6 +400,25 @@ mod tests {
     }
 
     #[test]
+    fn dithering_keeps_the_average() {
+        let lit = |v: u8| Frame::from_luma_dithered(&vec![v; PIXELS]).unwrap().lit_count();
+        // A mid-grey field lights about half the pixels.
+        let half = lit(128) as f64 / PIXELS as f64;
+        assert!((half - 0.5).abs() < 0.01, "mid grey: {half}");
+        // No error is lost to rounding, so the lit count stays within 1% of the screen of what
+        // the grey level asks for (the rest leaks off the edges).
+        for v in [2u8, 3, 5, 10, 16, 32, 64, 192, 224, 240, 250, 253] {
+            let expected = v as f64 * PIXELS as f64 / 255.0;
+            let got = lit(v) as f64;
+            assert!((got - expected).abs() < 0.01 * PIXELS as f64, "grey {v}: {got} lit, expected {expected}");
+        }
+        // Near-black still lights something and near-white still leaves something dark; dividing
+        // each share by 16 and dropping the remainder lost all of it.
+        assert!(lit(2) > 0);
+        assert!(lit(253) < PIXELS);
+    }
+
+    #[test]
     fn wrong_sizes_are_errors() {
         for len in [0, 1, PIXELS - 1, PIXELS + 1, PIXELS * 4] {
             let data = vec![0u8; len];
@@ -446,6 +476,29 @@ mod tests {
         let lit: Vec<usize> = (0..WIDTH).filter(|&x| out[x] != 0).collect();
         assert_eq!(lit, vec![63]);
         assert!((0..HEIGHT).all(|y| out[y * WIDTH + 63] == 128));
+    }
+
+    #[test]
+    fn fit_enlarges_without_grey_seams() {
+        // 7×1 stripes stretched to 128×18 (rows 11..29): 128/7 is not a whole number.
+        let stripes: Vec<u8> = (0..7).map(|x| if x % 2 == 0 { 255 } else { 0 }).collect();
+        let out = fit_luma(&stripes, 7, 1).unwrap();
+        assert!(out.iter().all(|&v| v == 0 || v == 255), "grey pixel in {out:?}");
+        // Every source column shows up, in order, as runs of 18 or 19 pixels.
+        let row = &out[20 * WIDTH..21 * WIDTH];
+        let mut runs = vec![(row[0], 0usize)];
+        for &v in row {
+            match runs.last_mut() {
+                Some((last, n)) if *last == v => *n += 1,
+                _ => runs.push((v, 1)),
+            }
+        }
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![255, 0, 255, 0, 255, 0, 255]);
+        assert!(runs.iter().all(|r| (18..=19).contains(&r.1)), "{runs:?}");
+        // A 7×7 checkerboard enlarged to 40×40: still only black and white.
+        let board: Vec<u8> = (0..49).map(|i| if (i % 7 + i / 7) % 2 == 0 { 255 } else { 0 }).collect();
+        let out = fit_luma(&board, 7, 7).unwrap();
+        assert!(out.iter().all(|&v| v == 0 || v == 255));
     }
 
     #[test]
