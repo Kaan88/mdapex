@@ -47,27 +47,37 @@ sinks. Run this procedure on hardware only after an independent review of the br
 
 ## Hard STOP and recovery
 
-Stop at the first unexpected result. Keep the full output and both the baseline and the
-write invocation's backup. Do not deliberately induce a failure on the keyboard. An explicit
-restore is another flash operation and takes a new five-slot snapshot of the current state
-first. Use the exact command printed by mdapex, with the verified pre-write backup as its
-source. Example for slot 3 in PowerShell:
+Keep the full output, the baseline and the write invocation's backup. Let mdapex finish its
+bounded recovery before taking any further action. Once an erase may have happened, a failed
+attempt can restart from erase with the same image, for up to three write attempts in total.
+If all fail, mdapex can make up to two automatic restore attempts using the original verified
+backup of the target. The write lock and SteelSeries checks apply to every attempt. When
+the command exits, review its result before any further write. Do not induce a failure on the
+keyboard.
+
+If automatic restore fails, take read-only diagnostics and verify the specified pre-write
+backup. The printed command is the explicit fallback. It backs up the current state, then
+allows up to two attempts to restore the selected slot from that verified source. Example for
+slot 3 in PowerShell:
 
 ```powershell
 mdapex flash --write restore --slot 3 --from 'C:\path\to\pre-write-backup'
 ```
 
-| Where it stopped | What to do |
+| Where it failed | Automatic behavior and operator check |
 |---|---|
-| Before erase | No restore is needed. Stop and resolve the refusal or bad pre-flight result before considering a new run. |
-| Erase send or reply, including timeout or nonzero status | The erase may have happened. No chunks should follow. Verify the recovery backup and check the keyboard with a read-only dump. If the target needs recovery, use `mdapex flash --write restore --slot N --from <pre-write-backup>` once, after review. |
-| During the chunks | Record the failed byte offset. The target may be only partly written. After read-only checks and review, use `mdapex flash --write restore --slot N --from <pre-write-backup>` once if the target needs recovery. |
-| At `B1` | Record status, reply bytes if present, and the failure. After read-only checks and review, use `mdapex flash --write restore --slot N --from <pre-write-backup>` once if the target needs recovery. |
-| Target read-back fails or differs | Keep the snapshot and any USB capture. Treat the target as unverified. Use `mdapex flash --write restore --slot N --from <pre-write-backup>` once if read-only checks and review indicate recovery is needed. |
-| Another slot differs or cannot be read | Treat this as unexpected cross-slot behavior until explained. Stop all writes and take a read-only dump. The printed command restores only the target. Use it only if the target actually needs recovery. After an independent review, any recovery of a changed slot K must explicitly name K with `mdapex flash --write restore --slot K --from <pre-write-backup>`. |
+| Before the first erase | mdapex reports the refusal and exits before mutation. Resolve the pre-flight issue before considering a new run. |
+| Erase send or reply, including timeout or nonzero status | The tool records that erase may have happened and skips chunks for that attempt. The next allowed attempt starts with `02`. |
+| During the chunks | The tool records the failed byte offset. The next allowed attempt starts from erase and rewrites the whole image. |
+| At `B1` | The tool records the failure and the reply bytes when available. The next allowed attempt starts from erase. |
+| Target read-back fails or differs | The tool reports that the target did not verify. The next allowed attempt starts from erase. |
+| Another slot differs or cannot be read | The tool reports which slot failed the comparison after target read-back and stops without another erase. Take a read-only dump and investigate cross-slot behavior before authorizing any more writes. |
+| SteelSeries stays open or the process check fails during recovery | The send boundary refuses the retry or restore report. Record the failed recovery, exit SteelSeries or resolve the process check, and verify the original backup before using the explicit fallback. |
+| Automatic restore verifies | The tool reports that the original bytes were restored and verified, returns a failed identity result, and leaves the session read-only. Record the recovery. |
+| Automatic restore fails | The tool reports that the slot may be incomplete, stops writes, and prints the exact recovery command. Preserve the diagnostics. Consider the explicit fallback only after review. |
 
-If restore fails, preserve its diagnostics and the original verified source. Stop flash
-operations pending further review. A failed restore may have left the target incomplete.
+If the explicit fallback also fails, preserve its output and the original verified source.
+Keep flash operations stopped pending further review.
 
 ## Replug and final five-slot compare
 

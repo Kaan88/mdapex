@@ -65,7 +65,10 @@ SET_REPORT payloads are 644 bytes. Output replies arrive on interrupt IN endpoin
 The M4 writer sends the first three steps through the flash gate. It allows up to 5 s for
 `02 00`, requires status `00` for both output replies, and prints the two uninterpreted
 bytes from `B1`. Afterward it reads the target and then all five slots with `83`. The M4
-sequence ends with verification and leaves any reload to a separate operator command.
+CLI sequence ends with verification and leaves any reload to a separate operator command.
+Retries start from erase and use the same reports and reply checks. Automatic recovery uses
+the verified original slot bytes. The library edit API can perform the separate `B2` and
+`34 00` follow-up after successful verification.
 
 Reply framing: every reply seen is `<command> <status> <payload>` (`B1 00 01 01`, `B2 00 01`,
 `F5 00 01`, `1F 00 82`). What the payload byte means differs per command; do not assume.

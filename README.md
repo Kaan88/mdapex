@@ -71,9 +71,11 @@ What is left needs the keyboard, Windows or private dumps. To pick up:
 
 Flash writes require one supported keyboard on firmware 1.19.7, the mdapex write lock, all
 SteelSeries processes closed, and a fresh verified backup of all five slots. The writer accepts
-only profile slots and compares the full 12500-byte images after the write. A failure after erase
-can leave a slot blank or damaged. The tool stops at the failure and prints the explicit restore
-command. Backups live under `%APPDATA%\mdapex\backups`.
+only profile slots and compares the full 12500-byte images after the write. After a possible
+erase, the tool can retry the same image twice, then attempt to restore the verified original
+slot backup twice through the same gate. If automatic restoration fails, the tool prints the
+explicit restore command. A difference in another slot stops the session for read-only
+investigation. Backups live under `%APPDATA%\mdapex\backups`.
 
 ## Not affiliated
 
