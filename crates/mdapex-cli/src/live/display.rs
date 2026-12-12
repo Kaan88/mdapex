@@ -105,7 +105,7 @@ impl Action {
                     let reply = kb.clear_rgb();
                     print_observed_input(kb.last_exchange());
                     let reply = reply?;
-                    println!("sent 41; raw reply {}", super::hex(&reply));
+                    println!("sent 41; reply {}", super::hex(&reply));
                 }
             }
         }
@@ -126,6 +126,9 @@ fn print_observed_input(stats: &ExchangeStats) {
                 super::hex(report)
             );
         }
+    }
+    if let Some(error) = &stats.trailing_error {
+        eprintln!("trailing input observation failed ({error})");
     }
 }
 

@@ -113,6 +113,64 @@ mod tests {
         buf[0] = 1;
         assert!(feature_payload(&buf, 645).is_err());
     }
+
+    #[test]
+    fn trailing_reads_use_a_short_budget_and_preserve_the_matching_reply() {
+        struct Io(Vec<i32>);
+
+        impl RawIo for Io {
+            fn write_output(&mut self, _report: &Output) -> Result<()> {
+                Ok(())
+            }
+
+            fn read_input(
+                &mut self,
+                buf: &mut [u8; OUTPUT_LEN + 1],
+                timeout_ms: i32,
+            ) -> Result<usize> {
+                self.0.push(timeout_ms);
+                match self.0.len() {
+                    1 => Ok(0), // Pre-send drain.
+                    2 => {
+                        buf[0] = 0x41;
+                        Ok(OUTPUT_LEN)
+                    }
+                    3 => {
+                        buf[..3].copy_from_slice(&[0x1F, 0, 0x81]);
+                        Ok(OUTPUT_LEN)
+                    }
+                    4 => Err(Error::Hid("trailing read failed".into())),
+                    _ => panic!("unexpected read"),
+                }
+            }
+        }
+
+        let mut io = Io(Vec::new());
+        let mut stats = ExchangeStats::default();
+        let command = mdapex_proto::command::rgb_clear();
+        let reply = exchange_raw(
+            &mut io,
+            &command,
+            Duration::from_millis(500),
+            true,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(reply, command);
+        assert_eq!(stats.reply_len, OUTPUT_LEN);
+        assert_eq!(stats.trailing.len(), 1);
+        assert_eq!(stats.trailing[0][..3], [0x1F, 0, 0x81]);
+        assert_eq!(
+            stats.trailing_error.as_deref(),
+            Some("HID error: trailing read failed")
+        );
+        assert_eq!(io.0.len(), 4);
+        assert!(
+            io.0[2..].iter().all(|ms| (1..=50).contains(ms)),
+            "{:?}",
+            io.0
+        );
+    }
 }
 
 /// Raw report I/O underneath [`Transport::exchange`]: what a HID handle offers.
@@ -128,6 +186,8 @@ pub(crate) trait RawIo {
 pub(crate) const MAX_DRAIN: usize = 32;
 /// Most replies to other commands tolerated while waiting for the matching one.
 pub(crate) const MAX_STRAYS: usize = 4;
+/// Additional time for optional receive diagnostics after a matching reply.
+const TRAILING_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// What [`exchange_raw`] saw, for tracing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -136,8 +196,10 @@ pub struct ExchangeStats {
     pub drained: Vec<Vec<u8>>,
     /// Raw input read while waiting for the matching reply.
     pub strays: Vec<Vec<u8>>,
-    /// Raw input read after the matching reply, when requested, within the same deadline.
+    /// Raw input read after the matching reply, when requested, within the diagnostic budget.
     pub trailing: Vec<Vec<u8>>,
+    /// Read error during trailing observation. The matching reply remains valid.
+    pub trailing_error: Option<String>,
     /// Byte count the read of the matching reply returned (64 or 65, see [`input_payload`]).
     pub reply_len: usize,
 }
@@ -201,16 +263,22 @@ pub(crate) fn exchange_raw(
             return Err(too_many(command, &stats.strays));
         }
     };
-    while observe_trailing && stats.trailing.len() < MAX_DRAIN {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
+    if observe_trailing {
+        let deadline = Instant::now() + TRAILING_TIMEOUT;
+        while stats.trailing.len() < MAX_DRAIN {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match io.read_input(&mut buf, left.as_millis().max(1) as i32) {
+                Ok(0) => break,
+                Ok(n) => stats.trailing.push(buf[..n.min(buf.len())].to_vec()),
+                Err(e) => {
+                    stats.trailing_error = Some(e.to_string());
+                    break;
+                }
+            }
         }
-        let n = io.read_input(&mut buf, left.as_millis().max(1) as i32)?;
-        if n == 0 {
-            break;
-        }
-        stats.trailing.push(buf[..n.min(buf.len())].to_vec());
     }
     Ok(reply)
 }

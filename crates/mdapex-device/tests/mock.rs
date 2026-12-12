@@ -277,7 +277,7 @@ fn direct_oled_and_rgb_send_exact_reports() {
         ),
     ])
     .unwrap();
-    assert_eq!(k.clear_rgb().unwrap(), reply(&[0x41, 0x00])); // Mock's provisional reply.
+    assert_eq!(k.clear_rgb().unwrap(), reply(&[0x41, 0x00]));
 
     let mut oled = [0; FEATURE_LEN];
     oled[..3].copy_from_slice(&[0x1F, 0x81, 0x80]);
@@ -321,6 +321,19 @@ fn display_output_errors_are_reported_as_maybe_sent() {
     let message = err.to_string();
     assert!(message.contains("check the lighting before any retry"));
     assert!(!message.contains("reload"));
+}
+
+#[test]
+fn rgb_clear_reports_nonzero_device_status() {
+    let mut k = live(MockTransport::synthetic());
+    k.reader().transport_mut().fail_command = Some((0x41, 3));
+    assert!(matches!(
+        k.clear_rgb(),
+        Err(Error::Reply(ReplyError::Status {
+            command: 0x41,
+            status: 3
+        }))
+    ));
 }
 
 #[test]

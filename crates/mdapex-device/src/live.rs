@@ -21,7 +21,7 @@ use crate::{Error, Keyboard, LiveRecovery, MockTransport, Result, Transport};
 #[cfg(windows)]
 use crate::{HidTransport, Pacing, write_lock::WriteLock};
 
-/// Firmware versions allowed by the volatile write gate. M3b commands still need hardware tests.
+/// Firmware versions allowed by the volatile write gate.
 pub const SUPPORTED_FIRMWARE: &[&str] = &["1.19.7"];
 
 /// Pause after `B2` before the next report. The reply comes after about 19 ms; GG sent its next
@@ -33,6 +33,21 @@ pub const LOAD_SETTLE: Duration = Duration::from_millis(100);
 pub const LIVE_SETTLE: Duration = Duration::from_millis(100);
 
 /// The keyboard, with the volatile commands unlocked. Wraps a read-only [`Keyboard`].
+/// On hardware, the session owns the write lock until it closes.
+#[cfg_attr(
+    windows,
+    doc = r#"
+The hardware session cannot be converted to a standalone keyboard.
+
+```compile_fail
+use mdapex_device::{HidTransport, LiveKeyboard};
+
+fn detach(session: LiveKeyboard<HidTransport>) {
+    let _keyboard = session.into_keyboard();
+}
+```
+"#
+)]
 pub struct LiveKeyboard<T: Transport> {
     kb: Keyboard<T>,
     probe: ProcessProbe,
@@ -61,6 +76,11 @@ impl LiveKeyboard<MockTransport> {
         let mut k = LiveKeyboard::new(kb, probe)?;
         k.settle = false;
         Ok(k)
+    }
+
+    /// End a mock session and return its keyboard for inspecting the mock transport.
+    pub fn into_keyboard(self) -> Keyboard<MockTransport> {
+        self.kb
     }
 }
 
@@ -107,10 +127,6 @@ impl<T: Transport> LiveKeyboard<T> {
     /// The read-only operations (firmware, layout, region, slot reads).
     pub fn reader(&mut self) -> &mut Keyboard<T> {
         &mut self.kb
-    }
-
-    pub fn into_keyboard(self) -> Keyboard<T> {
-        self.kb
     }
 
     pub(crate) fn gate(&self) -> Result<()> {
@@ -235,10 +251,13 @@ impl<T: Transport> LiveKeyboard<T> {
         self.send_live_feature(&report, "40 (direct RGB)", LiveRecovery::ClearRgb, true)
     }
 
-    /// Clear direct RGB (`41`). Return the raw matching reply since its format is undocumented.
+    /// Clear direct RGB (`41`) and return the reply after checking for status `00`.
     pub fn clear_rgb(&mut self) -> Result<Output> {
-        self.send_live_output(&command::rgb_clear(), true)
-            .map_err(|e| after_send("41 (clear RGB)", e, LiveRecovery::ObserveRgbClear))
+        let reply = self
+            .send_live_output(&command::rgb_clear(), true)
+            .map_err(|e| after_send("41 (clear RGB)", e, LiveRecovery::ObserveRgbClear))?;
+        command::parse_rgb_clear(&reply)?;
+        Ok(reply)
     }
 
     fn send_live_feature(

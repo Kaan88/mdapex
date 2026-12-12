@@ -143,7 +143,7 @@ pub fn live_actuation(table: &ActuationTable) -> Feature {
 }
 
 /// Temporary OLED image: `1F 81 <640 packed bytes>`, with two zero bytes after the frame.
-/// The direct image's packing and persistence still need a hardware check.
+/// Hardware accepted stored-image packing, held the image until restore, and sent no reply.
 pub fn oled_direct_write(frame: &Frame) -> Feature {
     let mut r = [0u8; FEATURE_LEN];
     r[..2].copy_from_slice(&[CMD_OLED, OLED_DIRECT_WRITE]);
@@ -151,7 +151,7 @@ pub fn oled_direct_write(frame: &Frame) -> Feature {
     r
 }
 
-/// Restore the profile OLED image: `1F 82`. GG's start-up capture shows reply `1F 00 82`.
+/// Restore the profile OLED image: `1F 82`. Reply `1F 00 82`.
 pub fn oled_stop_direct_write() -> Output {
     output(&[CMD_OLED, OLED_STOP_DIRECT_WRITE])
 }
@@ -165,8 +165,8 @@ pub struct Rgb {
 }
 
 /// Per-key direct RGB: `40 <n> (hid, r, g, b) × n`, zero padded. Uses the default HID usage
-/// of each LED key in the supplied order. Colour persistence and treatment of omitted keys
-/// still need a hardware check.
+/// of each LED key in the supplied order. The hardware test changed A until clear, left the
+/// other keys on their onboard lighting, and saw no reply.
 pub fn rgb_direct(colours: &[(Key, Rgb)]) -> Result<Feature, String> {
     if colours.len() > MAX_RGB_KEYS {
         return Err(format!(
@@ -183,7 +183,7 @@ pub fn rgb_direct(colours: &[(Key, Rgb)]) -> Result<Feature, String> {
     Ok(r)
 }
 
-/// Clear direct RGB and return to onboard lighting: `41`. Its reply is undocumented.
+/// Clear direct RGB and return to onboard lighting: `41`. Reply `41 00`.
 pub fn rgb_clear() -> Output {
     output(&[CMD_RGB_CLEAR])
 }
@@ -372,6 +372,11 @@ pub fn parse_oled_stop_direct_write(reply: &Output) -> Result<(), ReplyError> {
         });
     }
     Ok(())
+}
+
+/// Reply to [`rgb_clear`]: opcode `41` followed by status `00` on success.
+pub fn parse_rgb_clear(reply: &Output) -> Result<(), ReplyError> {
+    check(reply, CMD_RGB_CLEAR)
 }
 
 /// The 500 data bytes of a flash-read reply (`83 00 <data>`).

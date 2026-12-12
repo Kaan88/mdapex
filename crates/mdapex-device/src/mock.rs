@@ -276,7 +276,7 @@ impl MockTransport {
                 reply(&[0x34, status])
             }
             (0x1F, 0x82) => reply(&[0x1F, status, 0x82]),
-            (0x41, 0x00) => reply(&[0x41, status]), // Placeholder based on common output framing.
+            (0x41, 0x00) => reply(&[0x41, status]),
             _ => {
                 return Err(Error::Hid(format!(
                     "mock: refuses output report {:02x?}",
