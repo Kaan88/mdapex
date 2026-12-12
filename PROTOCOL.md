@@ -2,6 +2,7 @@
 
 Sources:
 - USBPcap captures of GG: `captures/baseline_hub3.pcap` (remaps), `captures/batch2_hub3.pcap` (actuation); time markers in `captures/markers.txt`.
+- Flash-save timing and replies checked in `captures/baseline_hub3_clean.pcapng` and `captures/batch2_hub3_clean.pcapng`.
 - Decrypted GG device descriptors (golisp), supplied by the user: `reference/edescriptors/`.
   Main files: `apex_pro_tkl_2022.txt`, `base_apex_2022_wired.txt`, `base_apex_2022_tkl_layout_lighting*.txt`.
 
@@ -27,11 +28,11 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
 ## Commands
 | Cmd | Type | Payload | Meaning | |
 |---|---|---|---|---|
-| `02 01 <fs>` | output | | erase flash file `fs` (profile slot `0x80+idx`) | ✅ |
-| `03 01 <fs> <size:u16> <off:u32> <data>` | feature | 500-byte chunks | write flash file | ✅ |
-| `83 01 <fs> <size:u16> <off:u32>` | feature SET, then feature GET | reply (644-byte feature report) `83 <status=00> <size bytes>` | read flash file chunk. GG reads all 5 slots at start-up, 25 × 500 bytes each, SET and GET ~15 ms apart; `mdapex dump` does the same and gets back exactly GG's bytes | ✅ capture + hardware |
+| `02 01 <file>` | output → interrupt IN | reply `02 00` + zeros in 130–132 ms | erase profile file `0x80+idx` in filesystem `01` | ✅ captured, including reply |
+| `03 01 <file> F4 01 <off:u32 LE> <data>` | feature SET | 500 image bytes, then zero padding to 644 bytes. No reply. | write a profile-file chunk in filesystem `01` | ✅ |
+| `83 01 <file> <size:u16> <off:u32>` | feature SET, then feature GET | reply (644-byte feature report) `83 <status=00> <size bytes>` | read flash file chunk. GG reads all 5 slots at start-up, 25 × 500 bytes each, SET and GET ~15 ms apart; `mdapex dump` does the same and gets back exactly GG's bytes | ✅ capture + hardware |
 | `F5 00` | output→input | reply `F5 00 <region>` | read region id (= 1 on this unit) | ✅ |
-| `B1 <idx>` | output | | validate profile `idx` | ✅ |
+| `B1 <idx>` | output → interrupt IN | reply `B1 00 01 01` + zeros for the captured slot-1 save | validate profile by slot index `00..04` | ✅ |
 | `B2 <idx>` | output | reply `B2 00 <idx?>` (`B2 01` → `B2 00 01`, ~19 ms) | **load / activate** onboard profile `idx` (0–4); loading the active slot drops live changes | ✅ |
 | `34 <volatile>` | output | 0 or 1; reply `34 00` (~2 ms) | set profile volatile flag (0 after saving to a slot). `34 01` only in the descriptor (`post_deploy_onboard` for a non-slot deploy), never captured | ✅ `34 00` |
 | `90 00` | output→input | | firmware version (reply: `90 00 "1.19.7"`) | ✅ |
@@ -50,11 +51,21 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
 
 GG start-up sequence (✅, `startup` capture): `90`, `F5`, `90`, `F2`, `F5`, 5 × 25 `83` reads, then `1F 82`, `B2 01`, `34 00`, `90`.
 
-Profile save sequence (✅). Only `02`→`03`×25→`B1` is the descriptor's `write_onboard_profile_device_schema_8`; `B2`, `34` and `90` are separate calls GG makes afterwards:
-`02 01 81` → 25 × `03 01 81 f401 <off>` → `B1 01` → `B2 01` → `34 00` → `90`.
+Captured GG save of slot 1 (✅, file `0x81`). Output SET_REPORT payloads are 64 bytes and feature
+SET_REPORT payloads are 644 bytes. Output replies arrive on interrupt IN endpoint `0x82`.
 
-The write path in `mdapex_device::write` follows this sequence on the mock only (DESIGN M0.5).
-The erase reply it expects (`02 <status>`) is an assumption: no capture shows it yet.
+1. `02 01 81` → `02 00` + zeros, about 131 ms later (four captures, 130–132 ms).
+2. About 14 ms after the erase reply, GG starts sending 25 ×
+   `03 01 81 F4 01 <offset u32 LE> <500 bytes>`. Offsets run from 0 to 12000 in 500-byte
+   steps. The chunks arrive about 15–18 ms apart and have no replies.
+3. About 16 ms after the last chunk, GG sends `B1 01` → `B1 00 01 01` + zeros about 26 ms
+   later. `B1` takes index `01`, while `02` and `03` take file `81`.
+4. GG separately sends `B2 01` → `B2 00 01`, then `34 00`, then `90`.
+
+The M4 writer sends the first three steps through the flash gate. It allows up to 5 s for
+`02 00`, requires status `00` for both output replies, and prints the two uninterpreted
+bytes from `B1`. Afterward it reads the target and then all five slots with `83`. The M4
+sequence ends with verification and leaves any reload to a separate operator command.
 
 Reply framing: every reply seen is `<command> <status> <payload>` (`B1 00 01 01`, `B2 00 01`,
 `F5 00 01`, `1F 00 82`). What the payload byte means differs per command; do not assume.
@@ -151,8 +162,9 @@ byte-identical to the slots before the test:
   the active one, and the second-actuation layer (`38 61 … 02`).
 
 ## Still to verify on hardware
-- Erase `02 01 <fs>` reply: the mock assumes `02 <status>`; GG's capture showed the sequence but
-  the writer's parsing of the reply is unconfirmed. Also how long an erase takes (5 s allowed).
+- Run the M4 writer on firmware 1.19.7 after independent code review. GG's captured save was to
+  active slot 1. Flash writes to other slots and recovery of an interrupted slot have yet to be
+  observed with mdapex.
 - Real slots padded with `FF` after the profile (bytes 12324..12500): the flash writer refuses
   any other padding. The golden test `all_slots_parse_and_reimage_identically` checks it.
 - Profile names of 24 characters (no NUL left): the setters cap names at 23 until seen.

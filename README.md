@@ -8,14 +8,15 @@ per-key RGB and the OLED.
 **M3b passed on hardware on 2026-12-13 (firmware 1.19.7).** The CLI supports read-only `info`,
 `dump`, `show`, and `verify-backup`. Hardware tests have confirmed RAM-only actuation, OLED
 direct write and restore, and single-key RGB under `mdapex live --write`. All five onboard slots
-were byte-identical after the OLED phase and after replug. The flash write path runs against a
-mock keyboard in tests.
+were byte-identical after the OLED phase and after replug. **M4 code is ready and has yet to run
+on hardware.** It adds an identity rewrite and explicit restore for one onboard slot.
 It talks to the keyboard on Windows only; on Linux the workspace builds and its tests run against the mock transport.
 
 - [PROTOCOL.md](PROTOCOL.md): the USB protocol (what's confirmed by capture and what isn't yet)
 - [DESIGN.md](DESIGN.md): crate layout, safety design, milestones
 - [REVIEW.md](REVIEW.md): an independent review of the protocol notes
 - [M3b hardware test plan](docs/m3b-test-plan.md)
+- [M4 hardware test plan](docs/m4-test-plan.md)
 
 ## Volatile CLI commands
 
@@ -34,11 +35,23 @@ operation. The OLED and RGB previews run without opening the keyboard.
 | `rgb-key <KEY> <RRGGBB>` | Set one key's temporary colour, for example `rgb-key A FF0000`. |
 | `rgb-clear` | Return to onboard lighting. |
 
+## Profile flash commands
+
+| Command | Effect |
+|---|---|
+| `mdapex flash identity --slot N` | Read all five slots, write and verify a local backup, and show each report in the planned identity rewrite. |
+| `mdapex flash --write identity --slot N` | Take a fresh backup, rewrite the same bytes to slot N, and verify all five slots. |
+| `mdapex flash --write restore --slot N --from <backup-folder>` | Back up the current state and restore slot N from a verified backup. |
+
+Slots are indexed 0–4. There is no active-profile reload in the flash sequence. Use
+`mdapex live --write reload --active-slot N` separately if you intend to reload it and know
+which slot is active. Follow the [M4 hardware test plan](docs/m4-test-plan.md) for the first run.
+
 ## Next on the PC
 
 What is left needs the keyboard, Windows or private dumps. To pick up:
 
-1. `git checkout main && git pull`, then `cargo test --workspace` (also what CI runs).
+1. Stay on the independently reviewed checkout and run `cargo test --workspace` (also what CI runs).
 2. Put the private dumps in `fixtures/local/` (git-ignored): `slot_80.bin` .. `slot_84.bin`,
    `save_remap_a_to_b.bin`, `save_remap_a_to_c.bin`, `save_remap_a_to_a.bin`,
    `save_act_a_2_0.bin`, `save_act_a_1_0.bin`. Run `cargo test --workspace` again: the golden
@@ -50,17 +63,17 @@ What is left needs the keyboard, Windows or private dumps. To pick up:
    version have no CRC manifest and will not load; make a fresh one.
 4. `cargo run -p mdapex-gui` and check the read-only window: Read keyboard, a pulled cable is
    reported, no console window flashes.
-5. The next hardware milestone in DESIGN.md section 8 is M4 (identity rewrite of the active slot: needs
-   `02`, `03`, `B1` added to the HID allow-list and a HID constructor for `FlashWriter`, done
-   together with a capture of the erase reply), then M5, M6.
+5. The next hardware milestone is M4. After independent review, run the M4 test plan on the slot
+   you can most readily recover.
 6. Open guesses to confirm by capture are listed in PROTOCOL.md "Still to verify on hardware".
 
 ## Safety
 
-Writing to the keyboard's flash goes through a gate: all five onboard profiles are backed up
-first, and every write is followed by a read-back check. Firmware update, the bootloader and the
-region-write command are deliberately not implemented. This is unofficial software: use it at
-your own risk.
+Flash writes require one supported keyboard on firmware 1.19.7, the mdapex write lock, all
+SteelSeries processes closed, and a fresh verified backup of all five slots. The writer accepts
+only profile slots and compares the full 12500-byte images after the write. A failure after erase
+can leave a slot blank or damaged. The tool stops at the failure and prints the explicit restore
+command. Backups live under `%APPDATA%\mdapex\backups`.
 
 ## Not affiliated
 

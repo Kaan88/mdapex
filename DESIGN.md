@@ -1,7 +1,7 @@
 # Design: a Rust replacement for SteelSeries GG (Apex Pro TKL 2022, 1038:1628, Windows 11)
 
-Status (2026-12-13): M0, M0.5 (flash write against the mock only), M1 through M3b and the
-read-only start of M7 are built. M3b passed on hardware. See sections 4 and 8 and README
+Status (2026-12-13): M0 through M4 and the read-only start of M7 are built. M3b passed on
+hardware. M4 code is ready, not yet run on hardware. See sections 4 and 8 and README
 "Next on the PC". Read `REVIEW.md` first. This design assumes its
 corrections (100 mapping entries, request/reply on every output report, `90` = firmware version,
 the file-id danger).
@@ -68,16 +68,17 @@ library and must stay interchangeable.
 - `backup`: the on-disk store. Exists (`mdapex_device::backup`): new or empty leaf folder, every
   file created with `create_new` and read back (OS-cache level), never overwrites or deletes; the
   manifest, written last, records a CRC-32 of each whole slot file and marks the backup complete.
-  `load` requires the manifest and checks each file's length and CRC-32 against it; `verify_slot`
-  re-reads a slot file and compares it with what was recorded before it may be relied on. `mdapex
+  `load` requires the manifest and checks each file's length and CRC-32 against it. `verify`
+  re-reads the whole backup and compares it with what the session recorded. `mdapex
   dump` writes through it and `mdapex verify-backup <dir>` checks a folder. Per-keyboard subfolders are
   not done yet: backups go to `%APPDATA%\mdapex\backups\<UTC timestamp>`.
 - `guard`: the write gate (section 5).
 
-### apex-cli
-`apexctl info | backup | restore | profile show|diff|set-name|activate | remap | actuation |
-rapid-trigger | rapid-tap | oled | rgb | raw-log`. Every mutating command takes `--dry-run`; every
-command that touches a slot's flash additionally requires `--write-slot <n>`.
+### mdapex-cli
+
+`mdapex` provides `info`, `dump`, `verify-backup`, `show`, `live` and `flash`. Volatile and
+flash mutations each require `--write` on their respective subcommand. Flash commands require
+the slot index.
 
 ## 3. HID on Windows
 
@@ -171,44 +172,43 @@ Layered so that no single bug reaches flash.
    constant `0x01` inside the builders. No public function takes a raw file id or a raw command
    byte. There is no `raw_send` in the library; the CLI's debugging aid is a log reader, not a
    sender. `fw_update`, `75` and anything addressed to PID `0x1629` are not implemented at all,
-   and a unit test holds every builder to an allow-list of command bytes (since M3). The HID
-   transport also validates every report against that allow-list before it reaches hidapi
-   (`command::validate_output` / `validate_feature`), so nothing else can be sent.
-2. **Identity gate at open.** VID/PID, usage page, interface number, then `90`. Firmware must be
-   on an allow-list (start: `1.19.7`); otherwise the session is read-only unless
-   `--allow-unknown-firmware` is given, and writes additionally require the slot read back to
-   parse as schema 3 / 8.
-3. **Exclusivity.** If `SteelSeriesGG*.exe`, `SteelSeriesEngine*.exe` or
-   `SteelSeriesPrism*.exe` is running, mutating commands refuse with the process name. A named
-   mutex makes the CLI and the GUI exclude each other.
-4. **Read-modify-write only.** A write always starts from the slot's current bytes read in the
-   same session. There is no "build a profile from defaults" path in v1.
-5. **Backup before any write.** The first mutating command of a session reads all five slots
-   and stores them, before sending anything else:
-   `%APPDATA%\apexctl\backups\<serial-or-guid>\<UTC timestamp>\slot<n>.bin` plus a
-   `manifest.txt` (firmware, CRCs, tool version). Files are written atomically and read back.
-   A write is refused if the backup of that slot did not verify. Backups are never deleted by
-   the tool. Blobs that fail validation are saved too, marked as such.
-6. **Pre-flight on the new blob.** Parse it again from its own bytes (CRC, schemas, padding);
-   diff against the current blob and check the diff is confined to the byte ranges the
-   requested operation owns (a rename may touch 4..28 and 12320..12324 and nothing else).
-   Print the diff as field names.
-7. **Explicit consent.** Flash writes need `--write-slot <n>` naming the slot; without it the
-   command stops after printing the diff. `--dry-run` goes further and uses the recording
-   transport so nothing at all is sent. The GUI's equivalent is a confirmation sheet showing
-   the same field diff.
-8. **The write itself**, exactly GG's sequence: `02 01 <id>` (wait for `02 00`), 25 chunks of
-   500 at 15 ms, `B1 <idx>` (require `B1 00 ..`). Then, beyond GG: read the slot back with `83`
-   and compare all 12324 bytes.
-9. **Recovery.** On any failure after the erase: retry the same blob up to twice; then write the
-   verified backup of that slot; then stop, leave the session read-only and print the backup
-   path and the exact restore command. `B2` and `34 00` are sent only after a verified write.
+   and a unit test holds every builder to an allow-list of command bytes (since M3). The generic
+   checked HID path refuses `02`, `03` and `B1`. A separate checked path accepts only the flash
+   shapes in `mdapex_proto::flash_write` and requires a permit tied to the slot in the prepared
+   flash operation.
+2. **Identity gate at open.** Require one configuration collection with the supported VID/PID,
+   usage page and interface number, then identify it via `90`. M4 flash requires firmware `1.19.7`.
+3. **Exclusivity.** `Local\mdapex-keyboard` is shared with the volatile write gate. Every mutating
+   report rechecks immediately before the HID sink that no SteelSeries process is running.
+   The gate fails closed if the process list is unavailable.
+4. **Write source.** Identity starts with the exact bytes read from the requested slot in
+   the same session. Explicit restore starts with that slot in a verified backup for matching
+   firmware, layout and region. The current slot must still match the session's snapshot, which
+   can include a blank slot left by a previous failure.
+5. **Backup before any flash write.** Read all five slots, store the blobs in
+   `%APPDATA%\mdapex\backups\<UTC timestamp>\slot<n>.bin` and write `manifest.txt` last. Each
+   file is created without overwriting existing files, synced and read back. The entire
+   manifest and five full-file CRCs and images are verified again before erase. The snapshot
+   also preserves raw images that fail profile parsing.
+6. **Pre-flight on the intended blob.** Require CRC, schemas and FF padding and run the
+   pre-flight change check with no edits. The full 12500-byte transfer image must match the
+   intended bytes. The CLI prints the exact command headers, report lengths, padding and
+   per-chunk data CRCs before sending.
+7. **Explicit consent.** `mdapex flash identity --slot N` reads the keyboard, verifies the backup
+   and previews the write. Mutations require `mdapex flash --write identity --slot N` or
+   `mdapex flash --write restore --slot N --from <backup-folder>`.
+8. **The write itself.** Send `02 01 <file>` and allow 5 s for `02 00`, then send 25 chunks of
+   500 bytes at least 15 ms apart. Send `B1 <index>`, require `B1 00` and record reply bytes
+   2 and 3. Read the target back with `83`, then reread all five slots and compare every byte
+   with the intended target and the four baseline images. The active profile is not reloaded.
+9. **Recovery.** The first error stops the sequence. After a possible erase the session becomes
+   read-only and the CLI prints the failure phase, the verified recovery backup and the exact
+   restore command. Restore is a separate operator action through the same gate.
 10. **Flash wear.** Tweaking uses live commands (volatile); saving is a separate, explicit act.
     The GUI never saves on a slider drag.
 
-Residual risk, stated plainly: a power cut between erase and the last chunk leaves the slot
-empty. The firmware evidently tolerates invalid slots (that is what `B1` validation is for) and
-the backup restores it, but that tolerance is an assumption until M4 observes it.
+A power cut between erase and verification can leave the slot blank or incomplete. A recovery
+write is tested on the mock. The firmware's behavior with a damaged slot is still open.
 
 ## 6. Session model
 
@@ -314,40 +314,26 @@ passes; nothing in a later step is attempted before.
 | # | What | Sends to keyboard | Check |
 |---|---|---|---|
 | **M0** | `apex-proto`: profile view, CRC, key table, actuation table, OLED codec, command builders, chunker | nothing | All 5 captured blobs parse, CRC matches, re-seal is byte-identical; the diffs decode to "A -> B", "A -> C", "A 1.8 -> 2.0 -> 1.0"; chunking a blob reproduces the 25 captured `03` reports byte for byte; OLED bytes 2010..2650 render to the known picture; `38 61` builder reproduces batch2 frames 25 and 121. *Status: OLED codec (threshold, dither, fit, RGBA) done in `mdapex-proto::oled`* |
-| **M0.5** | `MockTransport` + `apex-device` logic against it, including fault injection (failure after erase, corrupt chunk, stray reply) | nothing | Recovery path restores the backup in every injected failure |
+| **M0.5** | `MockTransport` + `apex-device` logic against it, including fault injection (failure after erase, corrupt chunk, stray reply) | nothing | Mock exercises the write sequence, failure handling and backup recovery |
 | **C1** | Capture (user runs it, not the tool): start capture, **re-plug the keyboard**, launch GG, let it load, quit GG | n/a | Gives HID descriptors, `83` reply framing, all five slots as ground truth, `F2` / `F5` / `90` at init |
 | **M1** | Open + identify: enumerate, select 0xFFC0, `90`, `F2`, `F5` | 3 output reports, all read-only queries GG itself sends | Prints `1.19.7`, layout id, region; reply framing as in C1; GG-running check works |
 | **M2** | Read all five slots with `83`; `apexctl backup` | 125 feature set/get pairs, read-only | Every slot passes CRC and schema checks; slot 1 equals C1's blob (and `batch2 save1` if untouched since); two consecutive backups are identical |
 | **M3** | Volatile, no flash: `B2 <active>` (reload), `34`, live actuation `38 61` layer 0 | commands GG was captured sending | Key A actuates at the new depth; `B2` restores it; a re-read of all slots is unchanged |
 | **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | intended RAM only (all five slots shown unchanged), under `live --write` | Correct OLED orientation, profile image restored, one key lit and cleared, and all five slots byte-identical to the backup after OLED and after replug. *Done 2026-12-13 on firmware 1.19.7. See the [hardware result](docs/m3b-test-plan.md#result-2026-12-13).* |
-| **M4** | First flash write: **identity rewrite** of one slot (the bytes just read), full gate, read-back | erase + 25 chunks + `B1` | Read-back equals the backup; the other four slots unchanged; keyboard behaves the same. Then the smallest real change: rename, verify, rename back |
+| **M4** | First flash write: **identity rewrite** of one slot through the full gate. Code ready, not yet run on hardware. | erase + 25 chunks + `B1` | Target read-back matches all 12500 bytes, all five slots match the baseline after replug, and keyboard behavior is unchanged. See the [M4 test plan](docs/m4-test-plan.md). |
 | **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
 | **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged. *Status: builders for `38 61` layer 2 and `38 62/65/66/67` exist in `mdapex-proto::pending`, not sendable until verified* |
 | **M7** | `apex-gui` on `mdshared-ui::host`: read-only first (shows what M2 reads), then editing with preview, then save with the diff sheet. *Read-only skeleton exists (`mdapex-gui`), untested on a real window; see section 7* | as the library | Same checks as the CLI; a pulled cable mid-operation is reported, not hung |
 | **M8** | Tray, event collection 0xFFC1 (profile switched on the keyboard, on-keyboard actuation changes), GIF playback, RGB daemon | as above | GG stays closed for a week of normal use |
 
-M0.5 status (mock only): `mdapex_device::write::FlashWriter` does steps 4 to 9 of section 5
-against `MockTransport`: backup of all five slots first, read-modify-write check, pre-flight diff,
-GG's `02` (waiting up to 5 s) → 25 × `03` → `B1`, a full read-back, up to three tries with the
-SteelSeries gate before each, then restore of the backup and a session that stays read-only
-(also for volatile commands and a new writer); `34 00` only after a verified write, and `B2`
-only when the written slot is the active one the user named (loading another slot would switch
-profiles). Tests in
-`crates/mdapex-device/tests/flash_write.rs` inject each fault (erase status, lost erase reply,
-failed chunk, chunk refused after the erase, corrupt chunk, `B1` status, failed restore, GG
-starting mid-session, a corrupt chunk only the read-back catches, stale and stray replies). A
-slot whose padding after the profile is not all `FF` is refused, and a failed `B2` / `34 00`
-after a verified write is reported as `WrittenFollowUpFailed` (the slot holds the new profile).
-The writer has no HID constructor and
-the HID allow-list still refuses `02`, `03` and `B1`; enabling them is M4, on the keyboard. Not
-yet modelled: the erase reply's real format (the mock answers `02 <status>`, not captured), GG's
-trailing `90`, and the keyboard's timing for an erase.
+M4 uses one `FlashWriter` flow for real HID and mock tests. The fault tests cover missing or
+nonzero erase replies, transport and gate failures during chunks, nonzero `B1` status, corrupt
+data that `B1` accepts, and a change to another slot. An injectable sink checks both HID report
+lengths and flash allow-lists. The mock verifies explicit restoration of a blank slot.
 
-M4 notes: choose the slot the user cares about least; keep GG installed until M5 is finished,
-since GG can always rewrite a slot from its own copy of the configuration. Whether a slot other
-than the active one can be written without activating it is unknown (GG was only seen writing
-the active slot 1); the identity rewrite of the **active** slot is the path with capture
-evidence, so do that one first.
+Choose the slot the operator cares about least. The captures show GG writing active slot 1.
+Whether the device itself has any side effect when writing an inactive slot is an M4 observation
+to record.
 
 ## 9. Open questions
 
