@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use mdapex_proto::command;
 use mdapex_proto::flash::{CHUNK_LEN, IMAGE_LEN, Slot, chunk_offsets};
 
-use crate::{HidTransport, Result, Transport};
+#[cfg(windows)]
+use crate::HidTransport;
+use crate::{Result, Transport};
 
 /// Minimum gaps between reports. GG's HIDCONFIG asks for 13 ms between flash feature reports
 /// (15 ms observed at start-up) and 10 ms between ordinary commands.
@@ -31,6 +33,7 @@ pub struct Keyboard<T: Transport> {
     last_command: Option<Instant>,
 }
 
+#[cfg(windows)]
 impl Keyboard<HidTransport> {
     /// Open the real keyboard with hardware pacing.
     pub fn open() -> Result<Self> {

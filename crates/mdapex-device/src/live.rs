@@ -15,7 +15,9 @@ use mdapex_proto::flash::Slot;
 use mdapex_proto::profile::Profile;
 
 use crate::guard::{self, ProcessProbe};
-use crate::{Error, HidTransport, Keyboard, MockTransport, Result, Transport};
+#[cfg(windows)]
+use crate::HidTransport;
+use crate::{Error, Keyboard, MockTransport, Result, Transport};
 
 /// Firmware versions the volatile commands were captured on.
 pub const SUPPORTED_FIRMWARE: &[&str] = &["1.19.7"];
@@ -36,6 +38,7 @@ pub struct LiveKeyboard<T: Transport> {
     settle: bool,
 }
 
+#[cfg(windows)]
 impl LiveKeyboard<HidTransport> {
     /// Check for SteelSeries software **before** opening the device, then open it and pass the
     /// rest of the gate. The process probe is always the real one here.

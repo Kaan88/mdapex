@@ -54,6 +54,13 @@ pub fn require_no_steelseries(probe: ProcessProbe) -> Result<()> {
     }
 }
 
+/// No process lister off Windows: `None`, so the write gate refuses (fail closed).
+#[cfg(not(windows))]
+fn process_names() -> Option<Vec<String>> {
+    None
+}
+
+#[cfg(windows)]
 fn process_names() -> Option<Vec<String>> {
     // Full path: a bare "tasklist" would resolve through the current directory first.
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -89,6 +96,17 @@ mod tests {
         assert!(is_any_steelseries("SteelSeriesGGEZ.exe"));
         assert!(is_any_steelseries("SteelSeriesSonar.exe"));
         assert!(!is_any_steelseries("explorer.exe"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_the_probe_fails_closed() {
+        assert_eq!(steelseries_processes(), None);
+        assert_eq!(any_steelseries_processes(), None);
+        assert!(matches!(
+            require_no_steelseries(any_steelseries_processes),
+            Err(Error::ProcessCheckFailed)
+        ));
     }
 
     #[test]

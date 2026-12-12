@@ -8,4 +8,7 @@ repository.workspace = true
 
 [dependencies]
 mdapex-proto.workspace = true
+
+# The keyboard is only reached on Windows; elsewhere the crate builds with the mock only.
+[target.'cfg(windows)'.dependencies]
 hidapi.workspace = true

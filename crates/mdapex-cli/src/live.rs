@@ -2,7 +2,6 @@
 //! the report that would be sent is printed (a dry run, which may still *read* a slot).
 
 use clap::Subcommand;
-use mdapex_device::LiveKeyboard;
 use mdapex_proto::actuation::{ActuationTable, Level};
 use mdapex_proto::command;
 use mdapex_proto::flash::Slot;
@@ -110,7 +109,7 @@ pub fn run(write: bool, action: Action) -> Result<()> {
     if !write {
         return dry_run(action);
     }
-    let mut kb = LiveKeyboard::open()?;
+    let mut kb = crate::open_live()?;
     eprintln!("firmware {} (supported); no SteelSeries process running", kb.firmware());
     match action {
         Action::Reload { active_slot: n } => {

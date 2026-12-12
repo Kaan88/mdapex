@@ -8,17 +8,29 @@
 //! Used for DESIGN §9.5: does the 0xFFC1 event collection stream anything while the OLED
 //! actuation screen is open and a key moves?
 
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use hidapi::HidApi;
 
+#[cfg(windows)]
 const VID: u16 = 0x1038;
+#[cfg(windows)]
 const PID: u16 = 0x1628;
 
+#[cfg(windows)]
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("error: the keyboard is only supported on Windows");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 fn main() {
     let secs: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(60);
     let api = HidApi::new().expect("hidapi init");
