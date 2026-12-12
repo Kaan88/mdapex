@@ -20,6 +20,7 @@ Status: ✅ = confirmed in a capture, 📄 = from the descriptor only.
   - Input (the reply): `read_timeout` returns **64** bytes with the **command echo at `buf[0]`**; the backend strips the report ID 0 that Windows puts in front.
   - Feature GET: `get_feature_report` with `buf[0] = 0` returns **645**; `buf[0]` stays 0 and the payload is `buf[1..645]`.
   - Reads (`90`, `F2`, `F5`, 125 × `83`) worked with GG, Engine and Prism running: no stale or stray input reports were seen. GG only talks to the keyboard at start-up and when saving.
+  - `windows-native` opens with `FILE_SHARE_READ | FILE_SHARE_WRITE` and exposes no exclusive open. `mdapex` refuses ambiguous configuration interfaces, holds `Local\mdapex-keyboard` for each live write session, and checks for SteelSeries processes immediately before each mutating send. The mutex coordinates mdapex writers within the Windows session. Close other programs that may have the keyboard open before running the hardware test.
 - The `06 12 …` traffic seen once a second is a **different USB device** (address 5), not the keyboard.
 - ⚠️ In `02/03/83 <fs_id> <file_id>`, the bytes are a flash filesystem id and a file id. **fs 01 / file 02 is probably the firmware image** (see the descriptor's `fw_update`). Only ever use file ids `0x80–0x84` (profile slots).
 
@@ -120,8 +121,11 @@ GIFs are sent as frames at up to 10 FPS.
 Code ready for the [hardware test](docs/m3b-test-plan.md). The four reports use the same
 firmware and SteelSeries process gate as M3 and are checked by the HID allow-list before sending.
 `1F 81` and `40` use feature SET followed by the read-only `90 00` liveness query. The CLI uses
-the captured `1F 00 82` reply for OLED restore and prints any matching `41` input report as raw
-bytes. If `41` times out, it reports that the command may have been sent. The keyboard's visible
+the captured `1F 00 82` reply for OLED restore. The matcher skips other successful `1F` sub-command
+echoes within the same deadline and passes through `1F` status errors. The CLI prints the full
+unmatched input seen before or during the `90` check and the `41` exchange, plus any trailing
+reports within the same reply deadline. It also prints any matching `41` reply as raw bytes.
+If `41` times out, it reports that the command may have been sent. The keyboard's visible
 lighting determines whether the restore took effect.
 
 ## Volatile commands on hardware (M3, `mdapex live`, 2026-12-06) ✅
