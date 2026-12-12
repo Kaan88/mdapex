@@ -243,9 +243,12 @@ impl Profile {
 /// Why a setter refused. Nothing was changed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EditError {
-    /// Names are 1..=24 printable ASCII characters (0x20..=0x7E), as GG writes them.
+    /// Names are 1..=23 printable ASCII characters (0x20..=0x7E), as GG writes them, leaving at
+    /// least one NUL in the 24-byte field (a full 24-character name is unconfirmed).
     Name(String),
-    /// The key's mapping is fixed by the firmware (the six OLED menu keys).
+    /// The key's mapping is not changed by this tool: the six OLED menu keys (fixed by the
+    /// firmware) and keys whose default is not a keyboard key code, such as Fn, which opens the
+    /// meta layer and the OLED menu on the keyboard itself.
     FixedKey(Key),
     /// Only analog keys have an actuation depth.
     NotAnalog(Key),
@@ -259,8 +262,8 @@ pub enum EditError {
 impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EditError::Name(n) => write!(f, "profile name {n:?}: use 1 to 24 printable ASCII characters"),
-            EditError::FixedKey(k) => write!(f, "the mapping of {} is fixed by the firmware", k.name()),
+            EditError::Name(n) => write!(f, "profile name {n:?}: use 1 to 23 printable ASCII characters"),
+            EditError::FixedKey(k) => write!(f, "{} cannot be remapped with this tool", k.name()),
             EditError::NotAnalog(k) => write!(f, "{} has no adjustable actuation", k.name()),
             EditError::KeyCode(c) => write!(f, "key code {c:02x} is not a keyboard key code (04..e7)"),
             EditError::MetaLayer => write!(f, "editing the meta layer is not supported yet (unconfirmed by capture)"),
@@ -281,10 +284,10 @@ impl Profile {
         self.view_mut().crc.set(crc);
     }
 
-    /// Set the profile name: 1..=24 printable ASCII characters, zero padded, as GG writes it.
+    /// Set the profile name: 1..=23 printable ASCII characters, zero padded, as GG writes it.
     /// Touches bytes 4..28 and the CRC.
     pub fn set_name(&mut self, name: &str) -> Result<(), EditError> {
-        let ok = !name.is_empty() && name.len() <= 24 && name.bytes().all(|b| (0x20..=0x7E).contains(&b));
+        let ok = !name.is_empty() && name.len() <= 23 && name.bytes().all(|b| (0x20..=0x7E).contains(&b));
         if !ok {
             return Err(EditError::Name(name.into()));
         }
@@ -298,12 +301,12 @@ impl Profile {
     /// Remap a key on the normal layer to send one keyboard-page key code (`function 0x51`,
     /// `key_codes = [code, 0, 0, 0]`), the shape GG saved for A -> B and A -> C. Mapping a key to
     /// its own default code restores it (GG saved A -> A the same way). Touches the key's 5-byte
-    /// entry and the CRC. The meta layer and the OLED menu keys are refused.
+    /// entry and the CRC. The meta layer, the OLED menu keys and Fn are refused.
     pub fn set_remap(&mut self, layer: Layer, key: Key, code: u8) -> Result<(), EditError> {
         if layer == Layer::Meta {
             return Err(EditError::MetaLayer);
         }
-        if key.is_oled_key() {
+        if key.is_oled_key() || key.default_hid() > 0xE7 {
             return Err(EditError::FixedKey(key));
         }
         if !(0x04..=0xE7).contains(&code) {
