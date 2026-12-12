@@ -35,6 +35,20 @@ pub enum Error {
     Refused(String),
     /// A state-changing command failed after it may already have reached the keyboard.
     MaybeSent { command: String, cause: Box<Error> },
+    /// The backup store failed; nothing was written to the keyboard.
+    Backup(crate::backup::BackupError),
+    /// The new profile failed the pre-flight check; nothing was written.
+    Preflight(String),
+    /// The slot no longer equals its backup from the start of the session; nothing was written.
+    SlotChanged { index: u8 },
+    /// A written slot did not read back as written.
+    ReadBack { index: u8 },
+    /// Writing the new profile failed every try; the slot's backup was written back and read back.
+    WriteFailedRestored { index: u8, attempts: usize, backup: std::path::PathBuf, cause: String },
+    /// Writing failed and so did writing the backup back: the slot may be empty or damaged.
+    WriteFailedUnrestored { index: u8, backup: std::path::PathBuf, cause: String },
+    /// An earlier write failed in this session; the writer refuses everything since.
+    WriterStopped(String),
 }
 
 impl fmt::Display for Error {
@@ -91,11 +105,35 @@ impl fmt::Display for Error {
                 f,
                 "{command} may have been sent; the keyboard's state is unknown ({cause}). `mdapex live --write reload --active-slot <n>` returns to the stored profile"
             ),
+            Error::Backup(e) => write!(f, "backup: {e}; nothing was written"),
+            Error::Preflight(e) => write!(f, "{e}; nothing was written"),
+            Error::SlotChanged { index } => write!(
+                f,
+                "slot {index} changed since the backup at the start of this session (did GG save to it?); nothing was written"
+            ),
+            Error::ReadBack { index } => write!(f, "slot {index} did not read back as written"),
+            Error::WriteFailedRestored { index, attempts, backup, cause } => write!(
+                f,
+                "writing slot {index} failed {attempts} times ({cause}); its backup was written back and verified. Backup: {}. Stopping.",
+                backup.display()
+            ),
+            Error::WriteFailedUnrestored { index, backup, cause } => write!(
+                f,
+                "writing slot {index} failed ({cause}) and writing its backup back failed too: the slot may be empty or damaged. Backup: {}. Stopping; do not write anything else.",
+                backup.display()
+            ),
+            Error::WriterStopped(why) => write!(f, "refusing: an earlier write failed in this session ({why})"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl From<crate::backup::BackupError> for Error {
+    fn from(e: crate::backup::BackupError) -> Self {
+        Error::Backup(e)
+    }
+}
 
 impl From<ReplyError> for Error {
     fn from(e: ReplyError) -> Self {

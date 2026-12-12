@@ -93,7 +93,7 @@ impl<T: Transport> LiveKeyboard<T> {
         self.kb
     }
 
-    fn gate(&self) -> Result<()> {
+    pub(crate) fn gate(&self) -> Result<()> {
         guard::require_no_steelseries(self.probe)
     }
 

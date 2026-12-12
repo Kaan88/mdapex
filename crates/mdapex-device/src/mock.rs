@@ -7,6 +7,12 @@
 //! [`command::validate_feature`]); the mock **refuses everything else**, and records every report, so tests can
 //! prove a session sent nothing but what it should. Fault injection: stale input queued before a
 //! request, stray replies to other commands after it, an error status, a missing reply.
+//!
+//! The mock also models the profile-slot flash write (`02` erase, `03` chunk, `B1` validate),
+//! which the HID transport refuses: those reports pass [`mdapex_proto::flash_write`]'s mock-only
+//! checks here, and [`WriteFault`]s inject failures into them. The model is an assumption where
+//! the hardware was not observed: an erased slot reads as `0xFF`, and `B1` answers a non-zero
+//! status for a slot that does not parse.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -14,6 +20,8 @@ use std::time::Duration;
 
 use mdapex_proto::command::{self, FEATURE_LEN, Feature, OUTPUT_LEN, Output};
 use mdapex_proto::flash::{CHUNK_LEN, IMAGE_LEN, Slot};
+use mdapex_proto::flash_write;
+use mdapex_proto::profile::Profile;
 
 use crate::transport::{ExchangeStats, RawIo, Transport, exchange_raw, input_payload};
 use crate::{Error, Result};
@@ -24,6 +32,23 @@ pub enum Sent {
     Output(Output),
     SetFeature(Box<Feature>),
     GetFeature,
+}
+
+/// A failure injected into one flash write, from its erase to its `B1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteFault {
+    /// This write goes through.
+    None,
+    /// The erase answers with this status (and erases nothing).
+    EraseStatus(u8),
+    /// The erase happens but its reply never comes.
+    DropEraseReply,
+    /// The `n`th chunk (0..25) fails in the HID layer and is not stored.
+    FailChunk(usize),
+    /// The `n`th chunk is stored with one byte flipped.
+    CorruptChunk(usize),
+    /// `B1` answers with this status.
+    ValidateStatus(u8),
 }
 
 pub struct MockTransport {
@@ -47,6 +72,11 @@ pub struct MockTransport {
     pub volatile: bool,
     /// The last live actuation report, until the next `B2` drops it.
     pub live_actuation: Option<Box<Feature>>,
+    /// Faults for the next flash writes, one per erase, in order; an empty queue means no fault.
+    pub write_faults: VecDeque<WriteFault>,
+    /// The fault of the write in progress.
+    fault: WriteFault,
+    chunks_seen: usize,
     input: VecDeque<Output>,
     pending_read: Option<(Slot, usize)>,
     sent: Vec<Sent>,
@@ -60,6 +90,39 @@ fn reply(bytes: &[u8]) -> Output {
 }
 
 impl MockTransport {
+    fn slot_of_file(file: u8) -> Slot {
+        Slot::ALL.into_iter().find(|s| *s as u8 == file).expect("validated")
+    }
+
+    /// `02` erase and `B1` validate. Returns `None` when the reply is to be swallowed.
+    fn answer_write(&mut self, request: &Output) -> Option<Output> {
+        match request[0] {
+            0x02 => {
+                self.fault = self.write_faults.pop_front().unwrap_or(WriteFault::None);
+                self.chunks_seen = 0;
+                if let WriteFault::EraseStatus(s) = self.fault {
+                    return Some(reply(&[0x02, s]));
+                }
+                let slot = Self::slot_of_file(request[2]);
+                self.slots[slot.index() as usize] = vec![0xFF; IMAGE_LEN];
+                if self.fault == WriteFault::DropEraseReply {
+                    return None;
+                }
+                Some(reply(&[0x02, 0]))
+            }
+            _ => {
+                if let WriteFault::ValidateStatus(s) = self.fault {
+                    return Some(reply(&[0xB1, s]));
+                }
+                let slot = Slot::from_index(request[1]).expect("validated");
+                match Profile::parse(self.slot(slot)) {
+                    Ok(_) => Some(reply(&[0xB1, 0, 1, 1])),
+                    Err(_) => Some(reply(&[0xB1, 0x01])),
+                }
+            }
+        }
+    }
+
     /// A keyboard whose five slots hold the given 12500-byte images.
     pub fn new(slots: [Vec<u8>; 5]) -> MockTransport {
         for s in &slots {
@@ -78,6 +141,9 @@ impl MockTransport {
             active: 1,
             volatile: false,
             live_actuation: None,
+            write_faults: VecDeque::new(),
+            fault: WriteFault::None,
+            chunks_seen: 0,
             input: VecDeque::new(),
             pending_read: None,
             sent: Vec::new(),
@@ -124,6 +190,12 @@ impl MockTransport {
         &self.slots[slot.index() as usize]
     }
 
+    /// Replace a slot's image directly, as if other software (GG) had saved to it.
+    pub fn set_slot(&mut self, slot: Slot, image: Vec<u8>) {
+        assert_eq!(image.len(), IMAGE_LEN, "slot images are {IMAGE_LEN} bytes");
+        self.slots[slot.index() as usize] = image;
+    }
+
     /// Queue an input report that is waiting before the next request (a stale reply).
     pub fn queue_stale(&mut self, report: Output) {
         self.input.push_back(report);
@@ -137,8 +209,16 @@ impl MockTransport {
         self.next_status.take().unwrap_or(0)
     }
 
+    /// Number of erases received so far (one per write attempt).
+    pub fn erases(&self) -> usize {
+        self.sent.iter().filter(|s| matches!(s, Sent::Output(r) if r[0] == 0x02)).count()
+    }
+
     fn answer(&mut self, request: &Output) -> Result<Option<Output>> {
-        command::validate_output(request).map_err(Error::Refused)?;
+        if command::validate_output(request).is_err() {
+            flash_write::validate_output(request).map_err(Error::Refused)?;
+            return Ok(self.answer_write(request));
+        }
         let status = match self.fail_command {
             Some((c, s)) if c == request[0] => {
                 self.fail_command = None;
@@ -226,7 +306,22 @@ impl Transport for MockTransport {
 
     fn set_feature(&mut self, report: &Feature) -> Result<()> {
         self.sent.push(Sent::SetFeature(Box::new(*report)));
-        command::validate_feature(report).map_err(Error::Refused)?;
+        if command::validate_feature(report).is_err() {
+            flash_write::validate_feature(report).map_err(Error::Refused)?;
+            let n = self.chunks_seen;
+            self.chunks_seen += 1;
+            if self.fault == WriteFault::FailChunk(n) {
+                return Err(Error::Hid(format!("mock: chunk {n} failed")));
+            }
+            let offset = u32::from_le_bytes([report[5], report[6], report[7], report[8]]) as usize;
+            let slot = Self::slot_of_file(report[2]);
+            let dst = &mut self.slots[slot.index() as usize][offset..offset + CHUNK_LEN];
+            dst.copy_from_slice(&report[9..9 + CHUNK_LEN]);
+            if self.fault == WriteFault::CorruptChunk(n) {
+                dst[17] ^= 0x40;
+            }
+            return Ok(());
+        }
         if report[0] == 0x38 {
             self.live_actuation = Some(Box::new(*report));
             return Ok(());
