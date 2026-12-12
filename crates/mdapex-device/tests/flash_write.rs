@@ -1,7 +1,7 @@
 //! The gated slot write against the mock, including injected failures (DESIGN M0.5).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use mdapex_device::mock::{Sent, WriteFault};
 use mdapex_device::{Error, FlashWriter, Keyboard, LiveKeyboard, MockTransport, Pacing};
@@ -271,6 +271,7 @@ fn each_fault_is_recovered_by_a_retry() {
         WriteFault::FailChunk(0),
         WriteFault::FailChunk(24),
         WriteFault::CorruptChunk(7),
+        WriteFault::CorruptChunkUnnoticed(7),
         WriteFault::ValidateStatus(2),
     ] {
         let d = TempDir::new();
@@ -356,5 +357,116 @@ fn an_invalid_slot_is_not_written() {
     let mut w = writer(MockTransport::synthetic(), &d);
     let valid = Profile::parse(MockTransport::valid_profiles().slot(Slot::Slot1)).unwrap();
     assert!(matches!(w.write_slot(Slot::Slot1, &valid, &[]), Err(Error::InvalidSlot { index: 1, .. })));
+    assert_eq!(mock(w).erases(), 0);
+}
+
+/// `B1` passing proves nothing by itself: a chunk that was stored wrongly while `B1` still answers
+/// OK must be caught by the read-back, every time, and end in the restored backup.
+#[test]
+fn the_read_back_catches_what_b1_misses() {
+    let d = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.write_faults.extend([WriteFault::CorruptChunkUnnoticed(0), WriteFault::CorruptChunkUnnoticed(24), WriteFault::CorruptChunkUnnoticed(9)]);
+    let mut w = writer(t, &d);
+    let original = w.backup().image(Slot::Slot1).to_vec();
+    let new = changed(&mut w);
+    let err = w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]).unwrap_err();
+    assert!(matches!(err, Error::WriteFailedRestored { index: 1, .. }), "{err}");
+    assert!(err.to_string().contains("did not read back"), "{err}");
+    assert!(w.stopped().is_some());
+    assert_eq!(mock(w).slot(Slot::Slot1), &original[..]);
+}
+
+/// Gate passes left before [`gg_after`] starts seeing GG.
+static PASSES: AtomicI32 = AtomicI32::new(i32::MAX);
+
+fn gg_after() -> Option<Vec<String>> {
+    Some(if PASSES.fetch_sub(1, Ordering::SeqCst) > 0 { vec![] } else { vec!["SteelSeriesGG.exe".into()] })
+}
+
+/// GG starts after the first try erased the slot. The remaining tries are refused by the gate,
+/// but the slot must not stay erased: the backup is written back regardless, then the session
+/// stops. The only test that uses [`PASSES`].
+#[test]
+fn steelseries_starting_after_the_erase_still_restores() {
+    let d = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.write_faults.push_back(WriteFault::FailChunk(3));
+    let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), gg_after).unwrap();
+    let mut w = FlashWriter::begin(live, Slot::Slot1, &d.0, "t", "t").unwrap();
+    let original = w.backup().image(Slot::Slot1).to_vec();
+    let new = changed(&mut w);
+    PASSES.store(1, Ordering::SeqCst); // the first try passes the gate, nothing after it does
+    let err = w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]).unwrap_err();
+    assert!(matches!(err, Error::WriteFailedRestored { index: 1, .. }), "{err}");
+    assert!(w.stopped().is_some());
+    let t = mock(w);
+    assert_eq!(t.slot(Slot::Slot1), &original[..], "not left erased");
+    assert_eq!(t.erases(), 2, "the failed try and the restore; the gated tries sent nothing");
+}
+
+/// An old `02 00` waiting in the input queue must not be taken for the answer to this erase.
+#[test]
+fn a_stale_erase_reply_is_not_taken_for_this_erase() {
+    let d = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.write_faults.push_back(WriteFault::EraseStatus(1));
+    let mut w = writer(t, &d);
+    let new = changed(&mut w);
+    let mut stale = [0u8; 64];
+    stale[0] = 0x02;
+    w.live().reader().transport_mut().queue_stale(stale);
+    let written = w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]).unwrap();
+    assert_eq!(written.attempts, 2, "the first erase failed; the stale OK did not hide that");
+}
+
+/// Replies to other commands around the erase and `B1` (GG's replies show up on every handle)
+/// are skipped, and the write still verifies.
+#[test]
+fn stray_replies_during_a_write_are_skipped() {
+    let d = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &d);
+    let new = changed(&mut w);
+    let mut stray = [0u8; 64];
+    stray[0] = 0x90;
+    w.live().reader().transport_mut().strays_after_next = vec![stray, stray];
+    let written = w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]).unwrap();
+    assert_eq!(written.attempts, 1);
+    assert_eq!(mock(w).slot(Slot::Slot1), &new.to_image()[..]);
+}
+
+/// The slot is written and verified, then `B2` fails: the error must say the slot was written
+/// (not "refused" / "nothing was written"), and the session goes on from the new contents.
+#[test]
+fn a_failed_follow_up_reports_the_slot_as_written() {
+    let d = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &d);
+    let new = changed(&mut w);
+    w.live().reader().transport_mut().fail_command = Some((0xB2, 1));
+    let err = w.write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())]).unwrap_err();
+    assert!(matches!(err, Error::WrittenFollowUpFailed { index: 1, .. }), "{err}");
+    assert!(err.to_string().contains("was written and verified"), "{err}");
+    assert!(w.stopped().is_none(), "the write itself succeeded");
+    assert_eq!(w.live().reader().transport().slot(Slot::Slot1), &new.to_image()[..]);
+    // The writer knows the slot holds the new profile: the next write builds on it.
+    let mut second = new.clone();
+    second.set_name("second").unwrap();
+    w.write_slot(Slot::Slot1, &second, &[Edit::Rename]).unwrap();
+    assert_eq!(mock(w).slot(Slot::Slot1), &second.to_image()[..]);
+}
+
+/// The image written always ends in `FF` padding. A slot whose padding holds something else
+/// would have bytes changed that no edit owns, so it is refused before any erase.
+#[test]
+fn a_slot_with_foreign_padding_is_not_written() {
+    let d = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    let mut image = t.slot(Slot::Slot1).to_vec();
+    *image.last_mut().unwrap() = 0x00;
+    t.set_slot(Slot::Slot1, image);
+    let mut w = writer(t, &d);
+    let same = Profile::parse(w.backup().image(Slot::Slot1)).unwrap();
+    assert!(matches!(w.write_slot(Slot::Slot1, &same, &[]), Err(Error::InvalidSlot { index: 1, .. })));
+    assert!(w.stopped().is_none());
     assert_eq!(mock(w).erases(), 0);
 }

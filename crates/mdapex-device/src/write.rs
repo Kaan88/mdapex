@@ -22,10 +22,12 @@
 //!    taken back out of the writer, and the error names the backup folder.
 //! 5. Only after a verified write: load the slot (`B2`) if it is the active slot the caller named,
 //!    and clear the volatile flag (`34 00`), as GG does after a save. Loading any other slot would
-//!    switch profiles, so a write to an inactive slot sends no `B2`.
+//!    switch profiles, so a write to an inactive slot sends no `B2`. If one of the two fails, the
+//!    error is [`Error::WrittenFollowUpFailed`]: the slot does hold the new profile by then.
 
 use mdapex_proto::edit::{Change, Edit, preflight};
 use mdapex_proto::flash::{CHUNK_LEN, Slot, chunk_offsets};
+use mdapex_proto::profile::PROFILE_LEN;
 use mdapex_proto::flash_write::{self, ERASE_TIMEOUT_MS};
 use mdapex_proto::profile::Profile;
 
@@ -133,6 +135,12 @@ impl<T: Transport> FlashWriter<T> {
         }
         let base =
             Profile::parse(&current).map_err(|e| Error::InvalidSlot { index, reason: e.to_string() })?;
+        // The written image ends in `FF` padding (as GG writes it). If the slot's padding holds
+        // anything else, the write would change bytes no edit owns: refuse.
+        if current[PROFILE_LEN..].iter().any(|&b| b != 0xFF) {
+            let reason = "the padding after the profile is not all FF".to_string();
+            return Err(Error::InvalidSlot { index, reason });
+        }
         let changes = preflight(&base, new.as_bytes(), edits).map_err(|e| Error::Preflight(e.to_string()))?;
         self.backup.verify_slot(slot)?;
         let image = new.to_image();
@@ -142,10 +150,15 @@ impl<T: Transport> FlashWriter<T> {
             match self.write_image(slot, &image, true) {
                 Ok(()) => {
                     self.expected[index as usize] = image;
+                    // From here on the slot holds the new profile: a failure of the follow-up
+                    // must say so, not read as "refused" or "nothing was written".
+                    let follow_up = |step: &'static str| {
+                        move |e: Error| Error::WrittenFollowUpFailed { index, step, cause: Box::new(e) }
+                    };
                     if slot == self.active {
-                        self.live.load_profile(slot)?;
+                        self.live.load_profile(slot).map_err(follow_up("loading it (B2)"))?;
                     }
-                    self.live.clear_volatile()?;
+                    self.live.clear_volatile().map_err(follow_up("clearing the volatile flag (34 00)"))?;
                     return Ok(Written { changes, attempts: attempt });
                 }
                 // Nothing was sent on the first try: the slot is as it was, nothing to recover.

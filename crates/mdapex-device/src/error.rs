@@ -47,6 +47,9 @@ pub enum Error {
     WriteFailedRestored { index: u8, attempts: usize, backup: std::path::PathBuf, cause: String },
     /// Writing failed and so did writing the backup back: the slot may be empty or damaged.
     WriteFailedUnrestored { index: u8, backup: std::path::PathBuf, cause: String },
+    /// The slot was written and read back correctly, but a command after it (`B2` or `34 00`)
+    /// failed. The flash holds the new profile; the keyboard may still run the old one.
+    WrittenFollowUpFailed { index: u8, step: &'static str, cause: Box<Error> },
     /// An earlier write failed in this session; the writer refuses everything since.
     WriterStopped(String),
 }
@@ -121,6 +124,10 @@ impl fmt::Display for Error {
                 f,
                 "writing slot {index} failed ({cause}) and writing its backup back failed too: the slot may be empty or damaged. Backup: {}. Stopping; do not write anything else.",
                 backup.display()
+            ),
+            Error::WrittenFollowUpFailed { index, step, cause } => write!(
+                f,
+                "slot {index} was written and verified, but {step} afterwards failed ({cause}). The slot holds the new profile; the keyboard may still run the old one until the slot is loaded again or the keyboard is replugged."
             ),
             Error::WriterStopped(why) => write!(f, "refusing: an earlier write failed in this session ({why})"),
         }

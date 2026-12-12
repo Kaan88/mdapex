@@ -47,6 +47,9 @@ pub enum WriteFault {
     FailChunk(usize),
     /// The `n`th chunk is stored with one byte flipped.
     CorruptChunk(usize),
+    /// The `n`th chunk is stored with one byte flipped and `B1` does not notice (answers OK):
+    /// what `B1` really checks is unknown, so only the read-back can be relied on to catch it.
+    CorruptChunkUnnoticed(usize),
     /// `B1` answers with this status.
     ValidateStatus(u8),
     /// The `n`th chunk is refused before it is sent (as an allow-list would), after the erase.
@@ -119,9 +122,10 @@ impl MockTransport {
                     return Some(reply(&[0xB1, s]));
                 }
                 let slot = Slot::from_index(request[1]).expect("validated");
+                let blind = matches!(self.fault, WriteFault::CorruptChunkUnnoticed(_));
                 match Profile::parse(self.slot(slot)) {
-                    Ok(_) => Some(reply(&[0xB1, 0, 1, 1])),
-                    Err(_) => Some(reply(&[0xB1, 0x01])),
+                    Err(_) if !blind => Some(reply(&[0xB1, 0x01])),
+                    _ => Some(reply(&[0xB1, 0, 1, 1])),
                 }
             }
         }
@@ -335,7 +339,7 @@ impl Transport for MockTransport {
             let slot = Self::slot_of_file(report[2]);
             let dst = &mut self.slots[slot.index() as usize][offset..offset + CHUNK_LEN];
             dst.copy_from_slice(&report[9..9 + CHUNK_LEN]);
-            if self.fault == WriteFault::CorruptChunk(n) {
+            if self.fault == WriteFault::CorruptChunk(n) || self.fault == WriteFault::CorruptChunkUnnoticed(n) {
                 dst[17] ^= 0x40;
             }
             return Ok(());
