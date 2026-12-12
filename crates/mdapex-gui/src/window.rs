@@ -120,15 +120,25 @@ impl Gui {
     }
 
     /// Start a device thread, abandoning the one before (if any): its results no longer count and
-    /// it sends nothing more.
-    fn start_device(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// it sends nothing more. False (reported, and nothing is busy) when it could not be started.
+    fn start_device(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         self.device = None;
         let id = self.state.new_thread();
         let proxy = cx.proxy();
         match DeviceThread::spawn(device::Hid, move |r| proxy.send(Msg::Device(id, r))) {
             Ok(d) => self.device = Some(d),
-            Err(e) => self.state.error = Some(format!("could not start the device thread: {e}")),
+            Err(e) => self
+                .state
+                .device_lost(format!("could not start the device thread: {e}")),
         }
+        self.device.is_some()
+    }
+
+    /// Ask the device thread for a read; false when there is none or it has ended.
+    fn request_read(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|d| d.request(Request::ReadAll))
     }
 
     /// Run the watchdog while a read is under way, restarting its wait; stop it otherwise.
@@ -145,13 +155,10 @@ impl Gui {
         if !self.state.begin_read() {
             return;
         }
-        let sent = self
-            .device
-            .as_ref()
-            .is_some_and(|d| d.request(Request::ReadAll));
-        if !sent {
-            self.state.device_lost();
-            self.start_device(cx);
+        // No thread (it could not be started before) or it has ended: start one and ask that
+        // one, so the press still reads. The read stays busy unless that fails too.
+        if !self.request_read() && self.start_device(cx) && !self.request_read() {
+            self.state.device_lost("the device thread stopped".into());
         }
         self.watch(cx);
         cx.request_redraw_all();
@@ -231,7 +238,7 @@ impl App for Gui {
     type Message = Msg;
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.start_device(cx);
+        let _ = self.start_device(cx);
         // The toolkit asks for the maximize button here as well as in `draw` (host/cx.rs).
         if !chrome::NATIVE_FRAME {
             let w = cx.size().0;
@@ -337,7 +344,7 @@ impl App for Gui {
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         if name == WATCHDOG && self.state.no_answer() {
             // The HID call may never return: leave that thread behind and start afresh.
-            self.start_device(cx);
+            let _ = self.start_device(cx);
             cx.request_redraw_all();
         }
     }

@@ -272,11 +272,11 @@ impl AppState {
         true
     }
 
-    /// The device thread is gone (it should not be): nothing is busy any more. The window starts
-    /// a new one.
-    pub fn device_lost(&mut self) {
+    /// There is no device thread to answer (it could not be started, or a new one ended at
+    /// once): nothing is busy any more, and `why` is the error shown.
+    pub fn device_lost(&mut self, why: String) {
         self.busy = false;
-        self.error = Some("the device thread stopped".into());
+        self.error = Some(why);
     }
 
     pub fn select_page(&mut self, page: Page) -> bool {
@@ -586,9 +586,35 @@ pub(crate) mod tests {
         assert!(!s.select_slot(Slot::Slot0));
         assert!(s.select_slot(Slot::Slot2));
         s.begin_read();
-        s.device_lost();
+        s.device_lost("the device thread stopped".into());
         assert!(s.can_read());
+        assert!(!s.watching(), "no watchdog for a read nobody will answer");
         assert!(s.status_line().contains("device thread stopped"));
+    }
+
+    #[test]
+    fn a_read_asked_of_a_replacement_thread_stays_busy_until_it_finishes() {
+        // The press found no thread: the window starts one and asks it, without ending the read.
+        let mut s = AppState::new();
+        let first = s.new_thread();
+        assert!(s.begin_read());
+        let second = s.new_thread();
+        assert!(s.watching(), "the watchdog covers the replacement's read");
+        assert!(!s.begin_read());
+        assert!(!s.apply_from(first, DeviceResult::Finished));
+        assert!(s.apply_from(second, DeviceResult::Started));
+        assert!(s.apply_from(second, DeviceResult::Info(Ok(info()))));
+        assert!(s.apply_from(second, DeviceResult::Finished));
+        assert!(s.can_read());
+        assert_eq!(s.error, None);
+        // No thread could be started at all: the reason is shown and nothing is busy.
+        assert!(s.begin_read());
+        s.device_lost("could not start the device thread: out of memory".into());
+        assert!(s.can_read() && !s.watching());
+        assert_eq!(
+            s.status_line(),
+            "Firmware 1.19.7, layout 1, region 2. Error: could not start the device thread: out of memory"
+        );
     }
 
     #[test]
