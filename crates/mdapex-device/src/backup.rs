@@ -52,7 +52,8 @@ pub const MANIFEST: &str = "manifest.txt";
 #[derive(Debug)]
 pub enum BackupError {
     Io { path: PathBuf, source: std::io::Error },
-    /// The folder already holds slot files or a manifest.
+    /// The folder already holds slot files or a manifest (a backup, or what an interrupted one
+    /// left behind).
     Exists(PathBuf),
     /// The folder exists and holds other files; a backup is only written into an empty folder.
     NotEmpty(PathBuf),
@@ -71,7 +72,7 @@ impl fmt::Display for BackupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BackupError::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            BackupError::Exists(p) => write!(f, "{} already holds a backup; not overwriting", p.display()),
+            BackupError::Exists(p) => write!(f, "{} already holds backup files (a backup, or the remains of an interrupted one); not overwriting, choose another folder", p.display()),
             BackupError::NotEmpty(p) => write!(f, "{} is not empty; a backup is only written into an empty folder", p.display()),
             BackupError::Mismatch(p) => write!(f, "{} does not match what was recorded when the backup was written (changed on disk since, or did not write correctly)", p.display()),
             BackupError::Length { path, len } => {
@@ -212,7 +213,18 @@ fn parse_manifest(path: &Path, text: &str) -> Result<(ManifestInfo, [(usize, u32
             let (Some(len), Some("bytes"), Some("crc32"), Some(crc)) = (len, unit, tag, crc) else {
                 return Err(bad(format!("{key}: expected \"<n> bytes  crc32 <hex>\"")));
             };
-            let len = len.parse().map_err(|_| bad(format!("{key}: bad length {len:?}")))?;
+            // Strict on purpose: a manifest cut short (crash while it was written) must not parse
+            // into a different length or CRC. The CRC is always 8 hex digits, the length digits only.
+            if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad(format!("{key}: bad length {len:?}")));
+            }
+            let len: usize = len.parse().map_err(|_| bad(format!("{key}: bad length {len:?}")))?;
+            if len != IMAGE_LEN {
+                return Err(bad(format!("{key}: recorded as {len} bytes, a slot file is always {IMAGE_LEN}")));
+            }
+            if crc.len() != 8 || !crc.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(bad(format!("{key}: bad crc32 {crc:?} (expected 8 hex digits)")));
+            }
             let crc = u32::from_str_radix(crc, 16).map_err(|_| bad(format!("{key}: bad crc32 {crc:?}")))?;
             let entry = &mut slots[slot.index() as usize];
             if entry.is_some() {
@@ -222,6 +234,16 @@ fn parse_manifest(path: &Path, text: &str) -> Result<(ManifestInfo, [(usize, u32
             continue;
         }
         let value = rest.to_string();
+        let seen = match key {
+            "created" => created.is_some(),
+            "firmware" => firmware.is_some(),
+            "layout" => layout.is_some(),
+            "region" => region.is_some(),
+            _ => false,
+        };
+        if seen {
+            return Err(bad(format!("{key} is listed twice")));
+        }
         match key {
             "created" => created = Some(value),
             "firmware" => firmware = Some(value),
@@ -283,16 +305,31 @@ impl Backup {
                 return Err(BackupError::Length { path: dir.join(slot_file_name(*slot)), len: image.len() });
             }
         }
+        // The manifest about to be written must read back as exactly this backup. It would not
+        // if a field held a line break (the firmware string comes from the keyboard); such a backup
+        // would be written "successfully" and then never load. Checked before anything is created.
+        let info = ManifestInfo { tool: tool.to_string(), created: created.to_string(), device: device.clone() };
+        let manifest = render_manifest(&info, &images);
+        let manifest_path = dir.join(MANIFEST);
+        let crcs: [u32; 5] = std::array::from_fn(|i| crc32(&images[i]));
+        let round_trips = matches!(
+            parse_manifest(&manifest_path, &manifest),
+            Ok((parsed, recorded)) if parsed == info && recorded.iter().zip(&crcs).all(|(r, c)| *r == (IMAGE_LEN, *c))
+        );
+        if !round_trips {
+            return Err(BackupError::Manifest {
+                path: manifest_path,
+                reason: "tool, created or firmware text cannot be recorded in a manifest (line break or stray whitespace); nothing was written".into(),
+            });
+        }
         if Self::holds_backup(dir) {
             return Err(BackupError::Exists(dir.to_path_buf()));
         }
         create_leaf(dir)?;
-        let info = ManifestInfo { tool: tool.to_string(), created: created.to_string(), device: device.clone() };
         for (slot, image) in Slot::ALL.iter().zip(&images) {
             write_verified(&dir.join(slot_file_name(*slot)), image)?;
         }
-        write_verified(&dir.join(MANIFEST), render_manifest(&info, &images).as_bytes())?;
-        let crcs = std::array::from_fn(|i| crc32(&images[i]));
+        write_verified(&manifest_path, manifest.as_bytes())?;
         Ok(Backup { dir: dir.to_path_buf(), images, crcs, info })
     }
 
@@ -322,7 +359,8 @@ impl Backup {
         for (slot, ((image, crc), (len, want))) in Slot::ALL.iter().zip(images.iter_mut().zip(crcs.iter_mut()).zip(recorded)) {
             let path = dir.join(slot_file_name(*slot));
             let bytes = fs::read(&path).map_err(io(&path))?;
-            if bytes.len() != IMAGE_LEN || bytes.len() != len {
+            debug_assert_eq!(len, IMAGE_LEN, "parse_manifest only accepts the slot length");
+            if bytes.len() != IMAGE_LEN {
                 return Err(BackupError::Length { path, len: bytes.len() });
             }
             if crc32(&bytes) != want {
@@ -563,6 +601,92 @@ mod tests {
         assert!(matches!(Backup::load(&t.0), Err(BackupError::Mismatch(_))));
         fs::write(t.0.join(MANIFEST), &text).unwrap();
         Backup::load(&t.0).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_cut_short_never_parses_into_something_else() {
+        let t = TempDir::new("truncated");
+        Backup::create(&t.0, images(&MockTransport::valid_profiles()), &info(), "20261212T000000Z", "mdapex 0.1.0").unwrap();
+        let path = t.0.join(MANIFEST);
+        let text = fs::read_to_string(&path).unwrap();
+        let full = parse_manifest(&path, &text).unwrap();
+        // Every prefix (a write that stopped part way) fails to parse, or parses to the same thing.
+        for cut in 0..text.len() {
+            if let Ok(got) = parse_manifest(&path, &text[..cut]) {
+                assert_eq!(got, full, "prefix of {cut} bytes parsed differently");
+            }
+        }
+        // And one cut inside the last CRC does not load.
+        let at = text.rfind("crc32 ").unwrap() + "crc32 ".len() + 4;
+        fs::write(&path, &text[..at]).unwrap();
+        assert!(matches!(Backup::load(&t.0), Err(BackupError::Manifest { .. })));
+    }
+
+    #[test]
+    fn manifest_parsing_is_strict() {
+        let t = TempDir::new("strict");
+        Backup::create(&t.0, images(&MockTransport::valid_profiles()), &info(), "1", "mdapex").unwrap();
+        let path = t.0.join(MANIFEST);
+        let text = fs::read_to_string(&path).unwrap();
+        let reason = |edited: String| match parse_manifest(&path, &edited) {
+            Err(BackupError::Manifest { reason, .. }) => reason,
+            other => panic!("expected a manifest error, got {other:?}"),
+        };
+        // A wrong recorded length is the manifest's fault, and the message says so (it used to
+        // report the 12500-byte file as "12500 bytes, expected 12500").
+        let r = reason(text.replacen("slot1.bin  12500 bytes", "slot1.bin  100 bytes", 1));
+        assert!(r.contains("slot1.bin") && r.contains("100"), "{r}");
+        fs::write(&path, text.replacen("slot1.bin  12500 bytes", "slot1.bin  100 bytes", 1)).unwrap();
+        assert!(matches!(Backup::load(&t.0), Err(BackupError::Manifest { .. })));
+        // Signs and short CRCs are not numbers here.
+        reason(text.replacen("12500 bytes", "+12500 bytes", 1));
+        let crc = format!("{:08x}", crc32(&fs::read(t.0.join("slot0.bin")).unwrap()));
+        reason(text.replacen(&crc, &format!("+{}", &crc[1..]), 1));
+        reason(text.replacen(&crc, &crc[..7], 1));
+        // A header line given twice is ambiguous.
+        assert!(reason(format!("{text}firmware 9.9.9\n")).contains("twice"));
+        // CRLF line ends (a manifest opened and saved in an editor) still parse.
+        assert_eq!(parse_manifest(&path, &text.replace('\n', "\r\n")).unwrap(), parse_manifest(&path, &text).unwrap());
+    }
+
+    #[test]
+    fn create_refuses_text_that_would_not_read_back() {
+        let mock = MockTransport::valid_profiles();
+        for (firmware, created, tool) in [
+            ("1.19.7\nslot0.bin  12500 bytes  crc32 00000000", "1", "mdapex"),
+            ("1.19.7\r", "1", "mdapex"),
+            ("1.19.7", "1\nfirmware 0", "mdapex"),
+            ("1.19.7", "1", "mdapex\n"),
+        ] {
+            let t = TempDir::new("injection");
+            let device = DeviceInfo { firmware: firmware.into(), layout: 1, region: 1 };
+            assert!(
+                matches!(Backup::create(&t.0, images(&mock), &device, created, tool), Err(BackupError::Manifest { .. })),
+                "{firmware:?} {created:?} {tool:?}"
+            );
+            assert!(!t.0.exists(), "nothing is created for a refused backup");
+        }
+        // Spaces inside a value are fine.
+        let t = TempDir::new("spaces");
+        let device = DeviceInfo { firmware: "1.19.7 beta 2".into(), layout: 1, region: 1 };
+        Backup::create(&t.0, images(&mock), &device, "now and then", "mdapex 0.1.0").unwrap();
+        assert_eq!(Backup::load(&t.0).unwrap().info().device, device);
+    }
+
+    #[test]
+    fn an_interrupted_backup_is_not_a_backup_and_is_not_reused() {
+        // Slot files without a manifest: what a crash before the last file leaves.
+        let t = TempDir::new("interrupted");
+        let mock = MockTransport::valid_profiles();
+        fs::create_dir_all(&t.0).unwrap();
+        for s in [Slot::Slot0, Slot::Slot1] {
+            fs::write(t.0.join(slot_file_name(s)), mock.slot(s)).unwrap();
+        }
+        assert!(matches!(Backup::load(&t.0), Err(BackupError::ManifestMissing(_))));
+        let err = Backup::create(&t.0, images(&mock), &info(), "1", "mdapex").unwrap_err();
+        assert!(matches!(err, BackupError::Exists(_)));
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
     }
 
     #[test]
