@@ -49,14 +49,14 @@ and compare all five slots against the baseline. Keep the logs and both sets of 
    baseline as shown below. Proceed to RGB only if every comparison returns `0`.
 6. **Light one key.** Run `mdapex live --write rgb-key A FF0000`, or choose a colour that contrasts
    with the onboard lighting. Require a successful `90` and check that A takes the requested
-   colour. Check that other keys continue their original lighting. Record any expiry within
-   10 seconds and save the raw input printed around `90`. If the result is unexpected, STOP.
+   colour. Check that other keys continue their original lighting. Record whether the direct
+   colour holds for more than 10 seconds before sending `41`. Save the raw input around `90`.
+   If the result is unexpected, STOP.
 7. **Clear direct RGB.** Run `mdapex live --write rgb-clear` with the direct colour still visible.
-   If the expected colour expired and original lighting resumed, you may reapply it once and
-   check its `90` before clearing promptly. Record the raw reply or timeout and look at the
-   lighting. Visible return to onboard lighting counts as a clear
-   even if `41` produces no matching reply. If lighting fails to return or the transition could
-   not be observed, stop and treat the clear as unconfirmed.
+   Expect reply `41 00` and a visible return to onboard lighting. Record the raw reply or
+   timeout, and inspect the lighting before any retry. If `41` is silent and `40` could have
+   expired on its own, a visible return is inconclusive. If lighting fails to return or the
+   transition could not be observed, stop and treat the clear as unconfirmed.
 8. **Replug and compare again.** Unplug and reconnect the same keyboard with other programs
    still closed. Confirm the original image and lighting. Run `mdapex dump --out <after-replug-folder>`
    into a fresh folder, then `mdapex verify-backup <after-replug-folder>`. Compare all five raw
@@ -80,3 +80,18 @@ Require exit code `0` for every slot. Exit `1` means a byte differs. Exit `2` me
 comparison failed. M3b passes when the correct OLED packing is identified, OLED restore and RGB
 clear are both visible, the selected key takes its requested colour, and every slot is
 byte-identical in both the OLED and replug checks. Keep dumps, captures, and observations local.
+
+## Result (2026-12-13)
+
+**Passed** on firmware `1.19.7` with one keyboard and all SteelSeries processes closed. The
+baseline dump and `verify-backup` passed.
+
+- `1F 81` matched the default MSB-first preview exactly and stayed visible for more than 10
+  seconds until restored. The post-write `90` succeeded with no stray input. The operator used
+  the default packing for the entire test. `1F 82` replied `1F 00 82` with zero padding and brought
+  back the profile image. The post-OLED dump matched all five baseline slots byte-for-byte.
+- `40 01 04 FF 00 00` with zero padding lit A red for more than 10 seconds until cleared. Other
+  keys kept onboard lighting. The post-write `90` succeeded with no reply from `40` or stray
+  input. `41` replied `41 00` with zero padding and returned A to onboard lighting.
+- OLED and lighting were normal after replug. The final dump matched all five baseline slots
+  byte-for-byte and passed `verify-backup`.

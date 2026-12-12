@@ -1,8 +1,8 @@
 # Design: a Rust replacement for SteelSeries GG (Apex Pro TKL 2022, 1038:1628, Windows 11)
 
-Status (2026-12-12): M0, M0.5 (flash write against the mock only), M1 to M3 and the read-only
-start of M7 are built; see the status notes in sections 4, 8 and README "Next on the PC". Read
-`REVIEW.md` first; this design assumes its
+Status (2026-12-13): M0, M0.5 (flash write against the mock only), M1 through M3b and the
+read-only start of M7 are built. M3b passed on hardware. See sections 4 and 8 and README
+"Next on the PC". Read `REVIEW.md` first. This design assumes its
 corrections (100 mapping entries, request/reply on every output report, `90` = firmware version,
 the file-id danger).
 
@@ -22,8 +22,8 @@ The user stops running GG. One keyboard, one OS.
 | Rapid tap (SOCD) | blob + live `38 66`, `38 67` | 📄 |
 | Profile name | blob bytes 4..28 | ✅ (read from capture) |
 | OLED image stored in profile | blob bytes 2010..2650 (and `38 83`) | ✅ format decoded from capture |
-| OLED live image / GIF | `1F 81`, `1F 82` | 📄 |
-| Per-key RGB | `40` direct write, `41` clear | 📄, and see 9.3: it is not persistent |
+| OLED live image | `1F 81`, `1F 82` | ✅ single frame and restore on hardware |
+| Per-key RGB | `40` direct write, `41` clear | ✅ one key and clear on hardware. See 9.3 for persistence. |
 
 Out of scope, permanently: firmware update, the bootloader (PID `0x1629`), region write (`75`),
 GameSense, Prism sync with other devices, macros recording (macro bytes are preserved, not
@@ -319,7 +319,7 @@ passes; nothing in a later step is attempted before.
 | **M1** | Open + identify: enumerate, select 0xFFC0, `90`, `F2`, `F5` | 3 output reports, all read-only queries GG itself sends | Prints `1.19.7`, layout id, region; reply framing as in C1; GG-running check works |
 | **M2** | Read all five slots with `83`; `apexctl backup` | 125 feature set/get pairs, read-only | Every slot passes CRC and schema checks; slot 1 equals C1's blob (and `batch2 save1` if untouched since); two consecutive backups are identical |
 | **M3** | Volatile, no flash: `B2 <active>` (reload), `34`, live actuation `38 61` layer 0 | commands GG was captured sending | Key A actuates at the new depth; `B2` restores it; a re-read of all slots is unchanged |
-| **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | RAM only, under `live --write` | Picture appears with correct orientation, `1F 82` returns to the profile image, one key lights, `41` clears, and all five slots match the backup. *Status: code ready, not yet checked on hardware. See the [test plan](docs/m3b-test-plan.md).* |
+| **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | RAM only, under `live --write` | Correct OLED orientation, profile image restored, one key lit and cleared, and all five slots byte-identical to the backup after OLED and after replug. *Done 2026-12-13 on firmware 1.19.7. See the [hardware result](docs/m3b-test-plan.md#result-2026-12-13).* |
 | **M4** | First flash write: **identity rewrite** of one slot (the bytes just read), full gate, read-back | erase + 25 chunks + `B1` | Read-back equals the backup; the other four slots unchanged; keyboard behaves the same. Then the smallest real change: rename, verify, rename back |
 | **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
 | **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged. *Status: builders for `38 61` layer 2 and `38 62/65/66/67` exist in `mdapex-proto::pending`, not sendable until verified* |
@@ -369,23 +369,19 @@ evidence, so do that one first.
 5. `B1` reply bytes 2..3 (`01 01`): provoke nothing; just record them for other slots at M4.
 6. Behaviour of an invalid slot (what `B1` answers, what `B2` does). Do not provoke on purpose;
    only observe if a write ever fails.
-7. `1F 81` bit order, whether a direct image persists until `1F 82` or times out, and whether
-   it produces a reply. The M3b CLI tries either bit order with an ASCII preview.
-8. `40`: whether colours hold until `41` or decay without a keep-alive, what omitted keys do,
-   and the maximum key count the firmware accepts (91 keys x 4 + 2 = 366 bytes fits in 644).
-   Check for replies to `40` and `41` and record their raw bytes if present.
-9. Whether live commands require `34 01` first, and what `34` changes that is observable.
-10. hidapi specifics: where the command echo lands in the read buffer with report ID 0.
+7. Maximum key count the firmware accepts for `40` (91 keys × 4 + 2 = 366 bytes fits in 644).
+   M3b verified a one-key write held until cleared over more than ten seconds without keep-alive.
+8. Whether the remaining live commands require `34 01` first, and what `34` changes that is observable.
+9. hidapi specifics: where the command echo lands in the read buffer with report ID 0.
 
 ### 9.3 Per-key RGB without GG: a real gap
 The onboard profile struct has **no per-key colour field**. `lighting_profile` holds only the
 lock-key and meta-key colours, a mask and a dimmer. `40` is a direct (host-driven) write, and
-GG's converter writes fixed lighting defaults into every profile. So either (a) the firmware
-stores Prism lighting somewhere not described in these four files (the Prism / "individually
-lit keyboard" descriptors are the place to look), or (b) per-key lighting only exists while a
-host streams it. Until capture 3 answers this, plan for (b): per-key RGB is a feature of the
-tray app (M8), which re-sends `40` after resume, re-plug and profile switch, and `41` on exit.
-State this limit in the UI.
+GG's converter writes fixed lighting defaults into every profile. M3b held A's direct colour
+for more than ten seconds without streaming and restored onboard lighting with `41`. It left
+all five slots unchanged. Whether Prism stores per-key colours elsewhere in firmware remains
+open. The tray app (M8) can re-send `40` after resume, replug and profile switch and clear it
+with `41` on exit.
 
 ### 9.4 Event collection
 `(sync-interface 0xffc1 0x0001 4)`: the keyboard pushes events (byte 1: `02` profile switched,

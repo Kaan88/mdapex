@@ -5,10 +5,11 @@ A small, open replacement for SteelSeries GG for the **Apex Pro TKL (2022)** key
 configure the keyboard: key remaps, per-key actuation, rapid trigger, rapid tap, onboard profiles,
 per-key RGB and the OLED.
 
-**Status: early.** The protocol is documented. A read-only library and CLI (`mdapex info`, `mdapex dump`, `mdapex show`, `mdapex verify-backup`) work on the keyboard,
-and so do volatile, RAM-only commands behind an explicit flag (`mdapex live --write reload | volatile-off | actuation`):
-live per-key actuation and reloading the active profile. Nothing in this repository writes the keyboard's flash yet:
-the flash write path exists, but only against a mock keyboard in the tests.
+**M3b passed on hardware on 2026-12-13 (firmware 1.19.7).** The CLI supports read-only `info`,
+`dump`, `show`, and `verify-backup`. Hardware tests have confirmed RAM-only actuation, OLED
+direct write and restore, and single-key RGB under `mdapex live --write`. All five onboard slots
+were byte-identical after the OLED phase and after replug. The flash write path runs against a
+mock keyboard in tests.
 It talks to the keyboard on Windows only; on Linux the workspace builds and its tests run against the mock transport.
 
 - [PROTOCOL.md](PROTOCOL.md): the USB protocol (what's confirmed by capture and what isn't yet)
@@ -33,8 +34,6 @@ operation. The OLED and RGB previews run without opening the keyboard.
 | `rgb-key <KEY> <RRGGBB>` | Set one key's temporary colour, for example `rgb-key A FF0000`. |
 | `rgb-clear` | Return to onboard lighting. |
 
-The OLED and RGB commands are ready for the M3b hardware test.
-
 ## Next on the PC
 
 What is left needs the keyboard, Windows or private dumps. To pick up:
@@ -51,8 +50,7 @@ What is left needs the keyboard, Windows or private dumps. To pick up:
    version have no CRC manifest and will not load; make a fresh one.
 4. `cargo run -p mdapex-gui` and check the read-only window: Read keyboard, a pulled cable is
    reported, no console window flashes.
-5. Hardware milestones in DESIGN.md section 8, in order: [M3b](docs/m3b-test-plan.md)
-   (OLED `1F 81/82`, RGB `40/41`), then M4 (identity rewrite of the active slot: needs
+5. The next hardware milestone in DESIGN.md section 8 is M4 (identity rewrite of the active slot: needs
    `02`, `03`, `B1` added to the HID allow-list and a HID constructor for `FlashWriter`, done
    together with a capture of the erase reply), then M5, M6.
 6. Open guesses to confirm by capture are listed in PROTOCOL.md "Still to verify on hardware".
