@@ -13,7 +13,7 @@
 use std::fmt;
 
 use crate::actuation::ActuationTable;
-use crate::flash::{CHUNK_LEN, PROFILE_FS, Slot};
+use crate::flash::{CHUNK_LEN, IMAGE_LEN, PROFILE_FS, Slot};
 use crate::keys::{Key, NUM_ANALOG_KEYS};
 use crate::oled::{FRAME_LEN, Frame};
 
@@ -232,7 +232,7 @@ pub fn validate_feature(r: &Feature) -> Result<(), String> {
             }
             if size != CHUNK_LEN
                 || !offset.is_multiple_of(CHUNK_LEN)
-                || offset + size > crate::flash::IMAGE_LEN
+                || offset > IMAGE_LEN - CHUNK_LEN
             {
                 return refuse("chunk size or offset");
             }
@@ -403,6 +403,15 @@ mod tests {
             &hex("830180f401f4010000")[..]
         );
         assert!(flash_read(Slot::Slot0, 0)[9..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn rejects_a_large_aligned_flash_offset_without_overflow() {
+        let chunk = CHUNK_LEN as u32;
+        let offset = u32::MAX - u32::MAX % chunk;
+        assert!(validate_feature(&flash_read(Slot::Slot0, offset)).is_err());
+        assert!(validate_feature(&flash_read(Slot::Slot0, IMAGE_LEN as u32)).is_err());
+        assert!(validate_feature(&flash_read(Slot::Slot0, (IMAGE_LEN - CHUNK_LEN) as u32)).is_ok());
     }
 
     #[test]
