@@ -2,13 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use mdapex_device::backup::{Backup, DeviceInfo, describe_image, slot_file_name};
+use mdapex_device::backup::{Backup, BackupError, DeviceInfo, describe_image, slot_file_name};
 use mdapex_proto::flash::Slot;
 
 use crate::Result;
 
 fn default_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("APPDATA").ok_or("APPDATA is not set; pass --out")?;
+    // An empty APPDATA would silently turn this into a path relative to the current folder.
+    let base = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).ok_or("APPDATA is not set; pass --out")?;
     Ok(PathBuf::from(base).join("mdapex").join("backups").join(crate::time::now_stamp()))
 }
 
@@ -18,7 +19,7 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
         None => default_dir()?,
     };
     if Backup::holds_backup(&dir) {
-        return Err(format!("{} already holds a backup; not overwriting", dir.display()).into());
+        return Err(BackupError::Exists(dir).into());
     }
 
     let mut kb = crate::open()?;
