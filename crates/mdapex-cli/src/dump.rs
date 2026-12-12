@@ -1,12 +1,9 @@
-//! `mdapex dump`: back up all five slots.
+//! `mdapex dump`: back up all five slots. `mdapex verify-backup`: check a backup folder.
 
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mdapex_proto::crc::stm32_crc;
+use mdapex_device::backup::{Backup, DeviceInfo, describe_image, slot_file_name};
 use mdapex_proto::flash::Slot;
-use mdapex_proto::profile::{CRC_OFFSET, Profile};
 
 use crate::Result;
 
@@ -15,74 +12,50 @@ fn default_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("mdapex").join("backups").join(crate::time::now_stamp()))
 }
 
-/// Write via a temporary file and rename, then read back and compare.
-pub fn write_verified(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    if fs::read(path)? != bytes {
-        return Err(format!("{} did not read back identically", path.display()).into());
-    }
-    Ok(())
-}
-
-fn slot_file(dir: &Path, slot: Slot) -> PathBuf {
-    dir.join(format!("slot{}.bin", slot.index()))
-}
-
 pub fn run(out: Option<PathBuf>) -> Result<()> {
     let dir = match out {
         Some(d) => d,
         None => default_dir()?,
     };
-    if Slot::ALL.iter().any(|s| slot_file(&dir, *s).exists()) || dir.join("manifest.txt").exists() {
+    if Backup::holds_backup(&dir) {
         return Err(format!("{} already holds a backup; not overwriting", dir.display()).into());
     }
 
     let mut kb = crate::open()?;
-    let fw = kb.firmware_version()?;
-    let layout = kb.layout()?;
-    let region = kb.region()?;
-    let mut images = Vec::new();
-    for slot in Slot::ALL {
+    let device = DeviceInfo { firmware: kb.firmware_version()?, layout: kb.layout()?, region: kb.region()? };
+    let mut images: [Vec<u8>; 5] = Default::default();
+    for (slot, image) in Slot::ALL.iter().zip(images.iter_mut()) {
         eprint!("reading slot {} ...", slot.index());
-        let image = kb.read_slot(slot)?;
+        *image = kb.read_slot(*slot)?;
         eprintln!(" done");
-        images.push((slot, image));
     }
     drop(kb);
 
-    fs::create_dir_all(&dir)?;
-    let mut manifest = format!(
-        "mdapex {} dump\ncreated {}\nfirmware {fw}\nlayout {layout}\nregion {region}\n\n",
-        env!("CARGO_PKG_VERSION"),
-        crate::time::now_stamp()
-    );
+    let tool = format!("mdapex {}", env!("CARGO_PKG_VERSION"));
+    let backup = Backup::create(&dir, images, &device, &crate::time::now_stamp(), &tool)?;
+    report(&backup, "their raw bytes are saved anyway")
+}
+
+/// Print one line per slot; fail if any slot did not parse.
+fn report(backup: &Backup, note: &str) -> Result<()> {
     let mut bad = 0;
-    for (slot, image) in &images {
-        let file = slot_file(&dir, *slot);
-        write_verified(&file, image)?;
-        let stored = u32::from_le_bytes(image[CRC_OFFSET..CRC_OFFSET + 4].try_into()?);
-        let line = match Profile::parse(image) {
-            Ok(p) => format!("ok   crc {stored:08x}  name {:?}", p.name()),
-            Err(e) => {
-                bad += 1;
-                let computed = stm32_crc(&image[..CRC_OFFSET]).unwrap_or(0);
-                format!("BAD  crc {stored:08x} (computed {computed:08x})  {e}")
-            }
-        };
-        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        println!("{name}  {line}");
-        manifest.push_str(&format!("{name}  {} bytes  {line}\n", image.len()));
+    for slot in Slot::ALL {
+        let line = describe_image(backup.image(slot));
+        if line.starts_with("BAD") {
+            bad += 1;
+        }
+        println!("{}  {line}", slot_file_name(slot));
     }
-    write_verified(&dir.join("manifest.txt"), manifest.as_bytes())?;
-    println!("backup in {}", dir.display());
+    println!("backup in {}", backup.dir().display());
     if bad > 0 {
-        return Err(format!("{bad} slot(s) did not parse; their raw bytes are saved anyway").into());
+        return Err(format!("{bad} slot(s) did not parse; {note}").into());
     }
     Ok(())
+}
+
+/// `mdapex verify-backup <dir>`: every slot file present, 12500 bytes, and whether it parses.
+/// Reads files only.
+pub fn verify(dir: &Path) -> Result<()> {
+    let backup = Backup::load(dir)?;
+    report(&backup, "the files are complete, but restoring them would not give a valid profile")
 }

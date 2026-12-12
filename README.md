@@ -5,7 +5,7 @@ A small, open replacement for SteelSeries GG for the **Apex Pro TKL (2022)** key
 configure the keyboard: key remaps, per-key actuation, rapid trigger, rapid tap, onboard profiles,
 per-key RGB and the OLED.
 
-**Status: early.** The protocol is documented. A read-only library and CLI (`mdapex info`, `mdapex dump`, `mdapex show`) work on the keyboard,
+**Status: early.** The protocol is documented. A read-only library and CLI (`mdapex info`, `mdapex dump`, `mdapex show`, `mdapex verify-backup`) work on the keyboard,
 and so do volatile, RAM-only commands behind an explicit flag (`mdapex live --write reload | volatile-off | actuation`):
 live per-key actuation and reloading the active profile. Nothing in this repository writes the keyboard's flash yet.
 It talks to the keyboard on Windows only; on Linux the workspace builds and its tests run against the mock transport.

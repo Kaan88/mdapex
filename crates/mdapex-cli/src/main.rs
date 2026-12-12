@@ -41,6 +41,12 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Check a backup folder made by `dump`: all five slot files present, 12500 bytes each,
+    /// and whether each parses. Reads files only; does not open the keyboard.
+    VerifyBackup {
+        /// The backup folder.
+        dir: PathBuf,
+    },
     /// Show a profile: name, remaps, actuation, optionally the OLED image.
     Show {
         /// A slot dump (12500 bytes) or bare profile (12324 bytes).
@@ -113,6 +119,7 @@ fn main() -> ExitCode {
     let r = match cli.command {
         Command::Info => info(),
         Command::Dump { out } => dump::run(out),
+        Command::VerifyBackup { dir } => dump::verify(&dir),
         Command::Show { file, slot, oled } => show::run(file, slot, oled),
         Command::Live { write, action } => live::run(write, action),
     };
