@@ -111,7 +111,7 @@ impl<T: Transport> LiveKeyboard<T> {
     /// Pass the write gate: `probe` must report no SteelSeries process, and the firmware
     /// (`90`, read-only) must be on [`SUPPORTED_FIRMWARE`]. `probe` runs again before every
     /// command this session sends.
-    fn new(mut kb: Keyboard<T>, probe: ProcessProbe) -> Result<Self> {
+    pub(crate) fn new(mut kb: Keyboard<T>, probe: ProcessProbe) -> Result<Self> {
         guard::require_no_steelseries(probe)?;
         let firmware = kb.firmware_version()?;
         if !SUPPORTED_FIRMWARE.contains(&firmware.as_str()) {

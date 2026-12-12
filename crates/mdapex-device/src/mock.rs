@@ -62,6 +62,7 @@ pub enum WriteFault {
     ValidateStatus(u8),
     DropValidateReply,
     ValidateSendError,
+    ReadBackDeadline,
     /// The `n`th chunk is refused before it is sent (as an allow-list would), after the erase.
     RefuseChunk(usize),
     RefuseChunkAndChangePeer {
@@ -82,11 +83,14 @@ pub enum ReadFault {
     Set,
     Get,
     Status(u8),
+    Deadline,
 }
 
 pub struct MockTransport {
     slots: [Vec<u8>; 5],
     pub firmware: String,
+    pub unit_id: String,
+    pub flash_closed: bool,
     pub layout: u8,
     pub region: u8,
     /// Send input reports with the report ID still in front (65 bytes) instead of stripped.
@@ -167,6 +171,9 @@ impl MockTransport {
                     return None;
                 }
                 let slot = Slot::from_index(request[1]).expect("validated");
+                if self.fault == WriteFault::ReadBackDeadline {
+                    self.read_faults[slot.index() as usize] = Some(ReadFault::Deadline);
+                }
                 let blind = matches!(self.fault, WriteFault::CorruptChunkUnnoticed(_));
                 if let WriteFault::ChangeOtherSlot(other) = self.fault {
                     self.slots[other.index() as usize][0] ^= 1;
@@ -203,6 +210,8 @@ impl MockTransport {
         MockTransport {
             slots,
             firmware: "1.19.7".into(),
+            unit_id: "serial:mock-unit".into(),
+            flash_closed: false,
             layout: 1,
             region: 1,
             report_id_in_reads: false,
@@ -400,6 +409,14 @@ impl RawIo for Io<'_> {
 }
 
 impl crate::transport::sealed::Sealed for MockTransport {
+    fn unit_id(&self) -> Option<&str> {
+        Some(&self.unit_id)
+    }
+
+    fn close_flash(&mut self) {
+        self.flash_closed = true;
+    }
+
     fn require_flash_quiet(&mut self, duration: Duration) -> Result<()> {
         self.quiet_periods.push(duration);
         self.input.extend(self.input_during_quiet.take());
@@ -435,6 +452,7 @@ impl crate::transport::sealed::Sealed for MockTransport {
         self.stats = ExchangeStats::default();
         permit.validate_feature(report)?;
         guard::require_no_steelseries(permit.mock_probe())?;
+        reject_pending_flash_input(&mut Io(self, None), report[0])?;
         let n = self.chunks_seen;
         if let WriteFault::RefuseChunkAndChangePeer { chunk, peer } = self.fault
             && chunk == n
@@ -526,6 +544,12 @@ impl Transport for MockTransport {
         r[1] = match self.read_faults[slot.index() as usize] {
             Some(ReadFault::Get) => return Err(Error::Hid("mock: slot GET_REPORT failed".into())),
             Some(ReadFault::Status(status)) => status,
+            Some(ReadFault::Deadline) => {
+                return Err(Error::HidDeadline {
+                    operation: "feature GET",
+                    completion: "mock cancellation completed".into(),
+                });
+            }
             _ => self.status(),
         };
         r[2..2 + CHUNK_LEN].copy_from_slice(&self.slot(slot)[offset..offset + CHUNK_LEN]);

@@ -32,6 +32,7 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
         firmware: kb.firmware_version()?,
         layout: kb.layout()?,
         region: kb.region()?,
+        unit_id: kb.unit_id().map(str::to_owned),
     };
     let mut images: [Vec<u8>; 5] = Default::default();
     for (slot, image) in Slot::ALL.iter().zip(images.iter_mut()) {
@@ -73,6 +74,9 @@ pub fn verify(dir: &Path) -> Result<()> {
         "firmware {}  layout {}  region {}",
         info.device.firmware, info.device.layout, info.device.region
     );
+    if let Some(id) = &info.device.unit_id {
+        println!("unit {id}");
+    }
     report(
         &backup,
         "the files match the manifest, but restoring them would not give a valid profile",

@@ -31,6 +31,17 @@ impl fmt::Display for LiveRecovery {
 
 #[derive(Debug)]
 pub enum Error {
+    /// A failed generic output invalidated and closed its native HID handle.
+    HidSessionClosed,
+    /// The Windows configuration collection already has a reader or writer.
+    HidSharingViolation,
+    /// The Windows HID driver did not complete a report before the caller deadline.
+    HidDeadline {
+        operation: &'static str,
+        completion: String,
+    },
+    /// The target and all four peers already match the recovery source.
+    RestoreUnneeded { index: u8 },
     /// The HID layer failed (open, write, read, feature report).
     Hid(String),
     /// No configuration interface of an Apex Pro TKL (2022) was found.
@@ -52,6 +63,8 @@ pub enum Error {
         received: Option<u8>,
         before_send: bool,
     },
+    /// A pre-send input check failed before any report was submitted.
+    FlashInputCheck { command: u8, cause: Box<Error> },
     /// A report of an unexpected size came back.
     ReportSize { expected: usize, got: usize },
     /// The keyboard answered, but not as expected.
@@ -126,6 +139,16 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::HidSessionClosed => f.write_str("HID session is closed after an I/O failure"),
+            Error::HidSharingViolation => f.write_str(
+                "another program has the keyboard's configuration interface open. Close GG, Engine, other mdapex sessions and listen",
+            ),
+            Error::HidDeadline { operation, completion } => {
+                write!(f, "{operation} exceeded its deadline ({completion})")
+            }
+            Error::RestoreUnneeded { index } => {
+                write!(f, "Slot {index} and all four peers already match the backup. Skipped recovery erase.")
+            }
             Error::Hid(m) => write!(f, "HID error: {m}"),
             Error::NotFound { seen } if seen.is_empty() => {
                 write!(f, "no Apex Pro TKL (2022) (USB 1038:1628) found")
@@ -169,6 +192,9 @@ impl fmt::Display for Error {
                     Some(opcode) => write!(f, " during flash exchange {opcode:02X}"),
                     None => f.write_str(" during the required flash quiet period"),
                 }
+            }
+            Error::FlashInputCheck { command, cause } => {
+                write!(f, "input check before flash report {command:02X} failed ({cause})")
             }
             Error::Reply(e) => write!(f, "{e}"),
             Error::SteelSeriesRunning(p) => write!(

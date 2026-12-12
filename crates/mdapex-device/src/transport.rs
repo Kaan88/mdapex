@@ -11,18 +11,36 @@ use crate::{Error, Result};
 pub(crate) mod sealed {
     use super::*;
 
-    /// Only this crate's transports ([`crate::HidTransport`], [`crate::MockTransport`]) exist.
+    /// Only this crate's transports exist. The generic HID session has no flash capabilities.
     pub trait Sealed {
-        fn require_flash_quiet(&mut self, duration: Duration) -> Result<()>;
+        fn unit_id(&self) -> Option<&str> {
+            None
+        }
+
+        fn close_flash(&mut self) {}
+
+        fn require_flash_quiet(&mut self, _duration: Duration) -> Result<()> {
+            Err(Error::Refused(
+                "flash requires the exclusive transport".into(),
+            ))
+        }
 
         fn exchange_flash(
             &mut self,
-            permit: &FlashPermit,
-            request: &Output,
-            timeout: Option<Duration>,
-        ) -> Result<Output>;
+            _permit: &FlashPermit,
+            _request: &Output,
+            _timeout: Option<Duration>,
+        ) -> Result<Output> {
+            Err(Error::Refused(
+                "flash requires the exclusive transport".into(),
+            ))
+        }
 
-        fn set_flash_feature(&mut self, permit: &FlashPermit, report: &Feature) -> Result<()>;
+        fn set_flash_feature(&mut self, _permit: &FlashPermit, _report: &Feature) -> Result<()> {
+            Err(Error::Refused(
+                "flash requires the exclusive transport".into(),
+            ))
+        }
     }
 }
 
@@ -295,11 +313,12 @@ pub(crate) fn require_quiet_raw(io: &mut impl RawIo, duration: Duration) -> Resu
 /// Check again after the process probe, which can take longer than the initial input drain.
 pub(crate) fn reject_pending_flash_input(io: &mut impl RawIo, command: u8) -> Result<()> {
     let mut buf = [0u8; OUTPUT_LEN + 1];
-    let n = io.read_input(&mut buf, 0).map_err(|error| {
-        Error::Refused(format!(
-            "flash input check before {command:02X} failed ({error})"
-        ))
-    })?;
+    let n = io
+        .read_input(&mut buf, 0)
+        .map_err(|cause| Error::FlashInputCheck {
+            command,
+            cause: Box::new(cause),
+        })?;
     if n == 0 {
         return Ok(());
     }

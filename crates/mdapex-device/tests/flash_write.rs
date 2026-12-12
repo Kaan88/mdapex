@@ -501,15 +501,15 @@ fn the_read_back_catches_what_b1_misses() {
 static PROBES: AtomicU32 = AtomicU32::new(0);
 
 fn gg_after() -> Option<Vec<String>> {
-    Some(if matches!(PROBES.fetch_add(1, Ordering::SeqCst), 3..=5) {
+    Some(if PROBES.fetch_add(1, Ordering::SeqCst) == 3 {
         vec!["SteelSeriesGG.exe".into()]
     } else {
         vec![]
     })
 }
 
-/// GG starts after erase and blocks the first chunk and both retry gates. It exits before
-/// recovery, so the backup can be written and verified through the same gate.
+/// Even one observation of GG after erase closes the writer. After GG exits, a fresh
+/// operator-directed recovery session can verify and restore the original image.
 #[test]
 fn steelseries_starting_after_the_erase_still_restores() {
     let d = TempDir::new();
@@ -523,16 +523,31 @@ fn steelseries_starting_after_the_erase_still_restores() {
         .write_slot(Slot::Slot1, &new, &[Edit::Actuation(a())])
         .unwrap_err();
     assert!(
-        matches!(err, Error::WriteFailedRestored { index: 1, .. }),
+        matches!(err, Error::WriteFailedUnrestored { index: 1, ref backup, .. } if *backup == d.0),
         "{err}"
     );
     assert!(w.stopped().is_some());
     let t = mock(w);
-    assert_eq!(t.slot(Slot::Slot1), &original[..], "not left erased");
+    assert!(t.flash_closed);
+    assert_eq!(
+        t.erases(),
+        1,
+        "no retries even if the next probe would clear"
+    );
+    assert_eq!(PROBES.load(Ordering::SeqCst), 4);
+    let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), no_gg).unwrap();
+    let mut recovery = FlashWriter::begin_recovery(live, Slot::Slot1, &d.0).unwrap();
+    recovery
+        .prepare_restore(Slot::Slot1, &d.0)
+        .unwrap()
+        .execute()
+        .unwrap();
+    let t = mock(recovery);
+    assert_eq!(t.slot(Slot::Slot1), &original[..]);
     assert_eq!(
         t.erases(),
         2,
-        "the failed try and the restore; the gated tries sent nothing"
+        "the failed try and the explicitly requested restore"
     );
 }
 

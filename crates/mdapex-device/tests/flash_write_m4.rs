@@ -99,12 +99,12 @@ fn dry_run_backs_up_all_five_slots_and_sends_only_reads() {
     for slot in Slot::ALL {
         assert_eq!(disk.image(slot), w.mock_mut().slot(slot));
     }
-    let plan = w.prepare_identity(TARGET).unwrap();
+    let plan = w.prepare_identity_preview(TARGET).unwrap();
     assert_eq!(plan.chunk_reports().count(), CHUNKS);
     assert_eq!(&plan.erase_report()[..3], &[0x02, 0x01, 0x83]);
     assert_eq!(&plan.validate_report()[..2], &[0xB1, 0x03]);
     let t = w.mock_mut();
-    assert_reads(&t.sent()[3..3 + 5 * CHUNKS * 2], &Slot::ALL);
+    assert_reads(&t.sent()[3..], &Slot::ALL);
     assert!(mutations(t).is_empty());
 }
 
@@ -305,17 +305,13 @@ fn persistent_steelseries_blocks_every_retry_and_automatic_restore() {
         let result = plan.execute();
         CLEAR_PROBES.set(None);
         let err = result.unwrap_err();
-        let gate_failures = if step == FlashStep::Validate {
-            1
-        } else {
-            ATTEMPTS + RESTORE_ATTEMPTS
-        };
         assert!(
             matches!(&err, Error::WriteFailedUnrestored { backup, cause, .. }
             if *backup == dir.0 && cause.contains(&step.to_string())
-                && cause.matches("SteelSeries software is running").count() == gate_failures)
+                && cause.matches("SteelSeries software is running").count() == 1)
         );
         assert_eq!(mutations(w.mock_mut()).len(), count);
+        assert!(w.mock_mut().flash_closed);
         assert!(matches!(
             w.into_live().clear_volatile(),
             Err(Error::WriterStopped(_))
@@ -361,7 +357,9 @@ fn restore_refuses_a_bad_source_and_keeps_the_original_source_in_recovery_errors
     let mut t = MockTransport::valid_profiles();
     t.set_slot(TARGET, vec![0xFF; IMAGE_LEN]);
     let invalid = writer(t, &damaged);
-    let mut attempt = writer(MockTransport::valid_profiles(), &fresh);
+    let mut t = MockTransport::valid_profiles();
+    t.set_slot(TARGET, vec![0xFF; IMAGE_LEN]);
+    let mut attempt = writer(t, &fresh);
     assert!(matches!(
         attempt.prepare_restore(TARGET, invalid.backup().dir()),
         Err(Error::InvalidSlot { .. })
@@ -535,6 +533,7 @@ fn dedicated_restore_accepts_target_set_get_and_status_errors() {
             ReadFault::Set => assert!(observed.to_string().contains("SET_REPORT")),
             ReadFault::Get => assert!(observed.to_string().contains("GET_REPORT")),
             ReadFault::Status(_) => assert!(matches!(observed, Error::Reply(_))),
+            ReadFault::Deadline => assert!(matches!(observed, Error::HidDeadline { .. })),
         }
         assert_eq!(plan.execute().unwrap().validation, (1, 1));
         assert_eq!(w.mock_mut().quiet_periods, [Duration::from_secs(2)]);
@@ -575,7 +574,8 @@ fn dedicated_restore_refuses_a_changed_or_unreadable_peer() {
 #[test]
 fn identity_requires_every_fresh_image_to_match_baseline() {
     let baseline = TempDir::new();
-    let _ = writer(MockTransport::valid_profiles(), &baseline);
+    let mut preview = writer(MockTransport::valid_profiles(), &baseline);
+    assert!(preview.prepare_identity_preview(TARGET).is_ok());
     for changed in Slot::ALL {
         let dir = TempDir::new();
         let mut t = MockTransport::valid_profiles();
@@ -692,4 +692,136 @@ fn an_edit_after_successful_restore_never_rolls_back_to_a_blank_snapshot() {
     };
     assert_eq!(Backup::load(&backup).unwrap().image(TARGET), verified);
     assert_eq!(w.mock_mut().slot(TARGET), verified);
+}
+
+#[test]
+fn a_post_erase_report_deadline_closes_the_handle_without_retrying() {
+    let dir = TempDir::new();
+    let mut t = MockTransport::valid_profiles();
+    t.write_faults.push_back(WriteFault::ReadBackDeadline);
+    let mut w = writer(t, &dir);
+    let err = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
+    assert!(
+        matches!(&err, Error::WriteFailedUnrestored { backup, cause, .. }
+        if *backup == dir.0 && cause.contains("feature GET exceeded its deadline")),
+        "{err}"
+    );
+    let t = w.mock_mut();
+    assert!(t.flash_closed);
+    assert_eq!(t.erases(), 1);
+    let complete_b1 = t
+        .sent()
+        .iter()
+        .position(|r| matches!(r, Sent::Output(p) if p[0] == 0xB1))
+        .unwrap();
+    assert_eq!(
+        t.sent().len(),
+        complete_b1 + 3,
+        "only the failing target SET/GET follows B1"
+    );
+}
+
+#[test]
+fn input_queued_after_erase_closes_the_handle_before_the_first_chunk() {
+    let dir = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &dir);
+    let mut unsolicited = [0; OUTPUT_LEN];
+    unsolicited[0] = 0x90;
+    w.mock_mut().trailing_after_next.push(unsolicited);
+    let err = w.prepare_identity(TARGET).unwrap().execute().unwrap_err();
+    assert!(
+        matches!(&err, Error::WriteFailedUnrestored { backup, cause, .. }
+            if *backup == dir.0 && cause.contains("offset 0")
+            && cause.contains("unexpected input opcode 90")),
+        "{err}"
+    );
+    assert!(w.mock_mut().flash_closed);
+    assert_eq!(w.mock_mut().erases(), 1);
+    assert_eq!(mutations(w.mock_mut()).len(), 1);
+}
+
+#[test]
+fn identity_refuses_a_preview_for_another_slot_or_folder() {
+    let baseline = TempDir::new();
+    let mut preview = writer(MockTransport::valid_profiles(), &baseline);
+    assert!(preview.prepare_identity_preview(OTHER).is_ok());
+    let fresh = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &fresh);
+    assert!(
+        matches!(w.prepare_identity_from_baseline(TARGET, &baseline.0), Err(Error::Backup(e))
+        if e.to_string().contains("identity preview does not name slot 3"))
+    );
+    assert!(mutations(w.mock_mut()).is_empty());
+
+    let copied = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &copied);
+    std::fs::copy(
+        baseline.0.join("identity-preview.txt"),
+        copied.0.join("identity-preview.txt"),
+    )
+    .unwrap();
+    assert!(
+        matches!(w.prepare_identity_from_baseline(OTHER, &copied.0), Err(Error::Backup(e))
+        if e.to_string().contains("in this backup folder"))
+    );
+    assert!(mutations(w.mock_mut()).is_empty());
+}
+
+#[test]
+fn identical_images_from_a_different_keyboard_do_not_authorize_identity_or_restore() {
+    for (old_id, other_id) in [
+        ("serial:unit-A", "serial:unit-B"),
+        ("path:mock-interface1", "path:mock-interface2"),
+    ] {
+        let baseline = TempDir::new();
+        let mut t = MockTransport::valid_profiles();
+        t.unit_id = old_id.into();
+        let mut preview = writer(t, &baseline);
+        preview.prepare_identity_preview(TARGET).unwrap();
+        assert_eq!(
+            Backup::load(&baseline.0)
+                .unwrap()
+                .info()
+                .device
+                .unit_id
+                .as_deref(),
+            Some(old_id)
+        );
+
+        let fresh = TempDir::new();
+        let mut t = MockTransport::valid_profiles();
+        t.unit_id = other_id.into();
+        let mut w = writer(t, &fresh);
+        assert!(
+            matches!(w.prepare_identity_from_baseline(TARGET, &baseline.0), Err(Error::Preflight(e))
+            if e.contains("unit identifier"))
+        );
+        assert!(mutations(w.mock_mut()).is_empty());
+        assert!(
+            matches!(FlashWriter::begin_recovery(w.into_live(), TARGET, &baseline.0), Err(Error::Preflight(e))
+            if e.contains("unit identifier"))
+        );
+    }
+}
+
+#[test]
+fn recovery_pins_one_source_and_skips_erase_if_all_slots_already_match() {
+    let source = TempDir::new();
+    let replacement = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &source);
+    let _ = writer(MockTransport::valid_profiles(), &replacement);
+    let t = MockTransport::valid_profiles();
+    let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), probe).unwrap();
+    let mut recovery = FlashWriter::begin_recovery(live, TARGET, &source.0).unwrap();
+    assert!(
+        matches!(recovery.prepare_restore(TARGET, &replacement.0), Err(Error::Refused(message))
+        if message.contains("pinned"))
+    );
+    let e = recovery
+        .prepare_restore(TARGET, &source.0)
+        .unwrap()
+        .execute()
+        .unwrap_err();
+    assert!(matches!(e, Error::RestoreUnneeded { index: 3 }));
+    assert!(mutations(recovery.mock_mut()).is_empty());
 }

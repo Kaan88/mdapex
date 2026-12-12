@@ -80,6 +80,15 @@ impl Keyboard<crate::MockTransport> {
 }
 
 impl<T: Transport> Keyboard<T> {
+    /// Unit serial when available, otherwise the configuration device instance path.
+    pub fn unit_id(&self) -> Option<&str> {
+        self.transport.unit_id()
+    }
+
+    pub(crate) fn close_flash(&mut self) {
+        self.transport.close_flash();
+    }
+
     pub(crate) fn require_flash_quiet(&mut self, duration: Duration) -> Result<()> {
         self.transport.require_flash_quiet(duration)
     }

@@ -47,6 +47,7 @@ use mdapex_proto::profile::{CRC_OFFSET, Profile};
 
 /// Name of the manifest file in a backup folder.
 pub const MANIFEST: &str = "manifest.txt";
+const IDENTITY_PREVIEW: &str = "identity-preview.txt";
 
 /// What went wrong with a backup. Kept apart from [`crate::Error`]: no keyboard is involved.
 #[derive(Debug)]
@@ -167,6 +168,8 @@ pub struct DeviceInfo {
     pub firmware: String,
     pub layout: u8,
     pub region: u8,
+    /// A USB serial or Windows configuration interface path. Legacy backups omit it.
+    pub unit_id: Option<String>,
 }
 
 /// How a slot image parsed, one line of the manifest.
@@ -210,9 +213,13 @@ pub struct Backup {
 
 fn render_manifest(info: &ManifestInfo, images: &[Vec<u8>; 5]) -> String {
     let mut manifest = format!(
-        "{} backup\ncreated {}\nfirmware {}\nlayout {}\nregion {}\n\n",
+        "{} backup\ncreated {}\nfirmware {}\nlayout {}\nregion {}\n",
         info.tool, info.created, info.device.firmware, info.device.layout, info.device.region
     );
+    if let Some(id) = &info.device.unit_id {
+        manifest.push_str(&format!("unit_id {id}\n"));
+    }
+    manifest.push('\n');
     for (slot, image) in Slot::ALL.iter().zip(images) {
         manifest.push_str(&format!(
             "{}  {} bytes  crc32 {:08x}  {}\n",
@@ -241,6 +248,7 @@ fn parse_manifest(
         .ok_or_else(|| bad("first line is not \"<tool> backup\"".into()))?
         .to_string();
     let (mut created, mut firmware, mut layout, mut region) = (None, None, None, None);
+    let mut unit_id = None;
     let mut slots: [Option<(usize, u32)>; 5] = [None; 5];
     for line in lines {
         if line.is_empty() {
@@ -286,6 +294,7 @@ fn parse_manifest(
             "firmware" => firmware.is_some(),
             "layout" => layout.is_some(),
             "region" => region.is_some(),
+            "unit_id" => unit_id.is_some(),
             _ => false,
         };
         if seen {
@@ -308,6 +317,18 @@ fn parse_manifest(
                         .map_err(|_| bad(format!("bad region {value:?}")))?,
                 )
             }
+            "unit_id" => {
+                let valid = value
+                    .strip_prefix("serial:")
+                    .or_else(|| value.strip_prefix("path:"))
+                    .is_some_and(|id| {
+                        !id.is_empty() && id == id.trim() && !id.chars().any(char::is_control)
+                    });
+                if !valid {
+                    return Err(bad("invalid unit identifier".into()));
+                }
+                unit_id = Some(value);
+            }
             _ => {}
         }
     }
@@ -319,6 +340,7 @@ fn parse_manifest(
             firmware: firmware.ok_or_else(|| missing("firmware"))?,
             layout: layout.ok_or_else(|| missing("layout"))?,
             region: region.ok_or_else(|| missing("region"))?,
+            unit_id,
         },
     };
     let mut out = [(0, 0); 5];
@@ -486,6 +508,36 @@ impl Backup {
         self.dir.join(slot_file_name(slot))
     }
 
+    /// Write once and read back a sidecar, binding this dry run to the slot and folder.
+    pub(crate) fn record_preview(&self, slot: Slot) -> Result<(), BackupError> {
+        let path = self.dir.join(IDENTITY_PREVIEW);
+        write_verified(&path, self.preview_contents(slot)?.as_bytes())
+    }
+
+    pub(crate) fn verify_preview(&self, slot: Slot) -> Result<(), BackupError> {
+        let path = self.dir.join(IDENTITY_PREVIEW);
+        let recorded = fs::read(&path).map_err(io(&path))?;
+        if recorded != self.preview_contents(slot)?.as_bytes() {
+            return Err(BackupError::Manifest {
+                path,
+                reason: format!(
+                    "identity preview does not name slot {} in this backup folder",
+                    slot.index()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn preview_contents(&self, slot: Slot) -> Result<String, BackupError> {
+        let dir = self.dir.canonicalize().map_err(io(&self.dir))?;
+        let folder = dir.to_str().ok_or_else(|| BackupError::Manifest {
+            path: self.dir.join(IDENTITY_PREVIEW),
+            reason: "backup folder path is not valid Unicode".into(),
+        })?;
+        Ok(format!("slot {}\nfolder {folder}\n", slot.index()))
+    }
+
     /// Re-read the manifest and all five slot files, check their CRCs, and require the same
     /// metadata and bytes as the backup this session recorded or loaded.
     pub fn verify(&self) -> Result<(), BackupError> {
@@ -554,6 +606,7 @@ mod tests {
             firmware: "1.19.7".into(),
             layout: 1,
             region: 1,
+            unit_id: None,
         }
     }
 
@@ -907,6 +960,7 @@ mod tests {
                 firmware: firmware.into(),
                 layout: 1,
                 region: 1,
+                unit_id: None,
             };
             assert!(
                 matches!(
@@ -923,6 +977,7 @@ mod tests {
             firmware: "1.19.7 beta 2".into(),
             layout: 1,
             region: 1,
+            unit_id: None,
         };
         Backup::create(&t.0, images(&mock), &device, "now and then", "mdapex 0.1.0").unwrap();
         assert_eq!(Backup::load(&t.0).unwrap().info().device, device);

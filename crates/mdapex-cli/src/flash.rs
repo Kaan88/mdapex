@@ -9,7 +9,11 @@ use mdapex_device::write::{ATTEMPTS, PreparedFlash, RESTORE_ATTEMPTS};
 use mdapex_device::{Error, FlashWriter, Transport};
 use mdapex_proto::flash::{CHUNK_LEN, Slot};
 
-use crate::{HidTransport, Result};
+use crate::Result;
+#[cfg(windows)]
+use mdapex_device::FlashHid;
+#[cfg(not(windows))]
+use mdapex_device::MockTransport as FlashHid;
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -34,22 +38,22 @@ pub enum Action {
 }
 
 #[cfg(windows)]
-fn open(backup: &Path, created: &str, tool: &str) -> Result<FlashWriter<HidTransport>> {
+fn open(backup: &Path, created: &str, tool: &str) -> Result<FlashWriter<FlashHid>> {
     Ok(FlashWriter::open(backup, created, tool)?)
 }
 
 #[cfg(windows)]
-fn open_recovery(slot: Slot, source: &Path) -> Result<FlashWriter<HidTransport>> {
+fn open_recovery(slot: Slot, source: &Path) -> Result<FlashWriter<FlashHid>> {
     Ok(FlashWriter::open_recovery(slot, source)?)
 }
 
 #[cfg(not(windows))]
-fn open_recovery(_slot: Slot, _source: &Path) -> Result<FlashWriter<HidTransport>> {
+fn open_recovery(_slot: Slot, _source: &Path) -> Result<FlashWriter<FlashHid>> {
     Err(crate::NOT_WINDOWS.into())
 }
 
 #[cfg(not(windows))]
-fn open(_backup: &Path, _created: &str, _tool: &str) -> Result<FlashWriter<HidTransport>> {
+fn open(_backup: &Path, _created: &str, _tool: &str) -> Result<FlashWriter<FlashHid>> {
     Err(crate::NOT_WINDOWS.into())
 }
 
@@ -105,7 +109,7 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
     } else if let Some(baseline) = baseline {
         writer.prepare_identity_from_baseline(slot, &baseline)?
     } else {
-        writer.prepare_identity(slot)?
+        writer.prepare_identity_preview(slot)?
     };
     {
         let mut out = io::stdout().lock();
@@ -115,6 +119,19 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
             plan.recovery_backup().info().device.firmware,
             plan.recovery_backup().dir().display()
         )?;
+        if plan
+            .recovery_backup()
+            .info()
+            .device
+            .unit_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("path:"))
+        {
+            writeln!(
+                out,
+                "USB serial unavailable. Using the configuration interface instance path."
+            )?;
+        }
         if let Some(error) = plan.target_read_error() {
             writeln!(
                 out,
@@ -144,7 +161,13 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
         eprintln!(
             "Rechecking the backup, the required slot reads and interface quiet before erase."
         );
-        let written = plan.execute()?;
+        let written = match plan.execute() {
+            Err(error @ Error::RestoreUnneeded { .. }) => {
+                println!("{error}");
+                return Ok(());
+            }
+            result => result?,
+        };
         let (a, b) = written.validation;
         // Sending and verifying have finished by the time this receipt is printed.
         for failure in &written.failures {

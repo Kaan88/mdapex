@@ -17,10 +17,17 @@ pub mod backup;
 #[cfg(any(windows, test))]
 mod checked_hid;
 mod error;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod flash_hid;
+#[cfg(any(windows, test))]
+mod flash_io;
 pub mod guard;
 #[cfg(windows)]
 pub mod hid;
 pub mod keyboard;
+#[cfg(any(windows, test))]
+mod legacy_hid;
 pub mod live;
 pub mod mock;
 pub mod transport;
@@ -30,6 +37,8 @@ pub mod write;
 mod write_lock;
 
 pub use error::{Error, LiveRecovery, Result};
+#[cfg(windows)]
+pub use flash_hid::FlashHid;
 #[cfg(windows)]
 pub use hid::HidTransport;
 pub use keyboard::{Keyboard, Pacing};

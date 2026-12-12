@@ -34,7 +34,7 @@ impl<I: HidSink> CheckedHid<I> {
 
     pub(crate) fn set_feature(&mut self, payload: &Feature) -> Result<()> {
         command::validate_feature(payload).map_err(Error::Refused)?;
-        self.write_framed_feature(payload)
+        self.write_framed_feature(payload, false)
     }
 
     pub(crate) fn exchange_flash(
@@ -64,13 +64,21 @@ impl<I: HidSink> CheckedHid<I> {
             .try_into()
             .map_err(|_| Error::Refused("flash feature payload must be 644 bytes".into()))?;
         permit.validate_feature(payload)?;
-        self.write_framed_feature(payload)
+        self.write_framed_feature(payload, true)
     }
 
-    fn write_framed_feature(&mut self, payload: &Feature) -> Result<()> {
+    pub(crate) fn write_exclusive_output(&mut self, payload: &Output) -> Result<()> {
+        command::validate_output(payload).map_err(Error::Refused)?;
+        self.write_framed_output(payload, true)
+    }
+
+    fn write_framed_feature(&mut self, payload: &Feature, flash: bool) -> Result<()> {
         let mut report = [0; FEATURE_LEN + 1];
         report[1..].copy_from_slice(payload);
         self.check_write(payload[0])?;
+        if flash {
+            reject_pending_flash_input(self, payload[0])?;
+        }
         self.sink.write_feature(&report)
     }
 
@@ -224,6 +232,10 @@ mod tests {
             padded_output,
         ] {
             assert!(matches!(io.write_output(&report), Err(Error::Refused(_))));
+            assert!(matches!(
+                io.write_exclusive_output(&report),
+                Err(Error::Refused(_))
+            ));
         }
 
         let frame = Frame::blank();
