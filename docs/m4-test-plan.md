@@ -30,7 +30,7 @@ $usbpcap = Read-Host 'USBPcap interface number from the list'
 $capture = Read-Host 'Absolute path for a new .pcapng capture outside the repository'
 & $tshark -i $usbpcap -w $capture
 # Stop with Ctrl+C after reconnect, then identify the device in the saved capture.
-& $tshark -r $capture -Y 'usb.idVendor == 0x1038 && usb.idProduct == 0x1628' -T fields -e frame.number -e usb.bus_id -e usb.device_address
+& $tshark -r $capture -2 -Y 'usb.idVendor == 0x1038 && usb.idProduct == 0x1628' -T fields -e frame.number -e usb.bus_id -e usb.device_address
 ```
 
 Start separate captures on that USBPcap interface for `info`, the exclusive dry run, and the
@@ -41,23 +41,25 @@ device re-enumerates, confirm its new address by descriptor before analyzing the
 $bus = Read-Host 'Keyboard USB bus from the capture'
 $device = Read-Host 'Keyboard USB device address from the capture'
 $kbd = "usb.bus_id == $bus && usb.device_address == $device"
-$output = "$kbd && usb.setup.bRequest == 0x09 && usb.setup.wValue == 0x0200 && usb.setup.wIndex == 1 && usb.setup.wLength == 64"
-$featureSet = "$kbd && usb.setup.bRequest == 0x09 && usb.setup.wValue == 0x0300 && usb.setup.wIndex == 1 && usb.setup.wLength == 644"
-$featureGet = "$kbd && usb.setup.bRequest == 0x01 && usb.setup.wValue == 0x0300 && usb.setup.wIndex == 1 && usb.setup.wLength == 644"
+$output = "$kbd && ((usb.setup.bRequest == 0x09 && usb.setup.wValue == 0x0200 && usb.setup.wIndex == 1 && usb.setup.wLength == 64) || (usbhid.setup.bRequest == 0x09 && usbhid.setup.wValue == 0x0200 && usbhid.setup.wIndex == 1 && usbhid.setup.wLength == 64))"
+$featureSet = "$kbd && ((usb.setup.bRequest == 0x09 && usb.setup.wValue == 0x0300 && usb.setup.wIndex == 1 && usb.setup.wLength == 644) || (usbhid.setup.bRequest == 0x09 && usbhid.setup.wValue == 0x0300 && usbhid.setup.wIndex == 1 && usbhid.setup.wLength == 644))"
+$featureGet = "$kbd && ((usb.setup.bRequest == 0x01 && usb.setup.wValue == 0x0300 && usb.setup.wIndex == 1 && usb.setup.wLength == 644) || (usbhid.setup.bRequest == 0x01 && usbhid.setup.wValue == 0x0300 && usbhid.setup.wIndex == 1 && usbhid.setup.wLength == 644))"
 $featureData = "$kbd && usb.transfer_type == 0x02 && usb.request_in && usb.data_len == 644"
 $input82 = "$kbd && usb.transfer_type == 0x01 && usb.endpoint_address == 0x82 && usb.data_len == 64"
 $interruptOut = "$kbd && usb.transfer_type == 0x01 && usb.endpoint_address.direction == 0"
 foreach ($filter in @($output, $featureSet, $featureGet, $featureData, $input82, $interruptOut)) {
-    & $tshark -r $capture -Y $filter -T fields -e frame.number -e usb.request_in -e usb.response_in -e usb.setup.wLength -e usb.data_len
+    & $tshark -r $capture -2 -Y $filter -T fields -e frame.number -e usb.request_in -e usb.response_in -e usb.setup.wLength -e usbhid.setup.wLength -e usb.data_len
 }
 # Inspect the complete traffic and the opcode at the start of each HID payload.
-& $tshark -r $capture -Y $kbd -V -x
+& $tshark -r $capture -2 -Y $kbd -V -x
 ```
 
-Use `usb.setup.wLength` for the HID payload length. USBPcap can show 72 bytes for an output SET
-or 652 for a feature SET when the 8-byte setup is included. Feature GET has an 8-byte request
-setup and a separate 644-byte response. Match its request and response frame numbers using
-`usb.response_in` and `usb.request_in`. The interrupt OUT filter must return no packets.
+Use `usb.setup.wLength` or `usbhid.setup.wLength` for the HID payload length, depending on how
+Wireshark dissected the setup. USBPcap can show 72 bytes for an output SET or 652 for a feature
+SET when the 8-byte setup is included. Feature GET has an 8-byte request setup and a separate
+644-byte response. Two-pass analysis (`-2`) populates the forward link `usb.response_in`.
+Match each GET request and response with `usb.response_in` and `usb.request_in`. The interrupt
+OUT filter must return no packets.
 
 1. Capture `mdapex info` using the generic hidapi path. Require `90`, `F2` and `F5` on the
    keyboard's interface 1 as control SET_REPORT (`bRequest = 0x09`, `wValue = 0x0200`,
@@ -79,7 +81,9 @@ setup and a separate 644-byte response. Match its request and response frame num
    (`bRequest = 0x01`, `wValue = 0x0300`) and its linked 644-byte response. The response
    starts with the `83` echo and status, followed by a 500-byte chunk. Both requests use
    interface 1 and `wLength = 644`. The Windows feature buffer is 645 bytes including report
-   ID `00`. Require no erase, write, validation or volatile reports.
+   ID `00`. Require no erase, write, validation or volatile reports. The tool polls for
+   unexpected interrupt input before and after each `83` pair and observes a final 50 ms
+   quiet period. Any unexpected input or input I/O error stops the dry run.
    Run `mdapex verify-backup <dry-run-folder>`, compare all five complete
    images with the baseline, and confirm that `identity-preview.txt` records slot N and the
    dry-run folder.
@@ -100,8 +104,9 @@ differs. Save the evidence for review. Proceed to the identity write only after 
 ## Identity write
 
 1. In its own USBPcap capture, run `mdapex flash --write identity --slot N --baseline <dry-run-folder>` once. All five
-   fresh images must match the dry-run backup byte for byte. Keep the fresh backup path
-   and exact recovery command that the tool prints and flushes before erase.
+   fresh images must match the dry-run backup byte for byte. The pre-erase slot rechecks
+   also poll for unexpected input and end with the same 50 ms quiet check. Keep the fresh
+   backup path and exact recovery command that the tool prints and flushes before erase.
 2. Expect a successful erase reply `02 00`, 25 paced feature SETs with no replies, and
    `B1 00`. Record the two `B1` reply bytes printed by mdapex. GG saw `01 01` for slot 1.
    With a USB capture, check that the outgoing mutating sequence matches the plan and that
