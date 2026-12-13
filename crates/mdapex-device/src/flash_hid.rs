@@ -534,6 +534,7 @@ mod tests {
         overlapped: Cell<*const OVERLAPPED>,
         expected_buffer: Cell<*const u8>,
         read_buffer: Cell<*mut u8>,
+        get_report_id: u8,
         error: Cell<i32>,
     }
 
@@ -567,6 +568,7 @@ mod tests {
                 overlapped: Cell::new(null()),
                 expected_buffer: Cell::new(null()),
                 read_buffer: Cell::new(null_mut()),
+                get_report_id: 0,
                 error: Cell::new(0),
             }
         }
@@ -720,6 +722,14 @@ mod tests {
                     if matches!(self.expected, ExpectedReport::Input) {
                         self.complete_input();
                     }
+                    if matches!(self.expected, ExpectedReport::Get) {
+                        let buffer = self.read_buffer.get();
+                        // SAFETY: transfer_with still holds the 645-byte feature GET buffer.
+                        unsafe {
+                            *buffer = self.get_report_id;
+                            *buffer.add(1) = 0x83;
+                        }
+                    }
                     // SAFETY: transfer_with supplied a live byte-count out parameter.
                     unsafe { *transferred = n as u32 };
                     1
@@ -759,7 +769,7 @@ mod tests {
                     self.complete_input();
                     65
                 } else {
-                    645
+                    644
                 };
                 // SAFETY: the pending guard supplied a live byte-count out parameter.
                 unsafe { *transferred = n };
@@ -784,7 +794,7 @@ mod tests {
 
     #[test]
     fn win32_seam_passes_exact_set_and_get_ioctl_arguments_once() {
-        let api = FakeIo::new(ExpectedReport::Set, Completion::Immediate(0));
+        let api = FakeIo::new(ExpectedReport::Set, Completion::Immediate(644));
         let mut sink = FlashSink::new(&api);
         let mut set = [0; FEATURE_LEN + 1];
         set[1] = 0x03;
@@ -795,12 +805,9 @@ mod tests {
         );
 
         let api = FakeIo::new(ExpectedReport::Get, Completion::Pending(644));
-        assert_eq!(
-            FlashSink::new(&api)
-                .get_feature(&mut [0; FEATURE_LEN + 1])
-                .unwrap(),
-            645
-        );
+        let mut get = [0; FEATURE_LEN + 1];
+        assert_eq!(FlashSink::new(&api).get_feature(&mut get).unwrap(), 645);
+        assert_eq!(&get[..2], &[0, 0x83]);
         assert_eq!(
             *api.trace.borrow(),
             ["create event", "submit", "wait", "drop event"]
@@ -823,10 +830,58 @@ mod tests {
         assert!(matches!(
             FlashSink::new(&api).get_feature(&mut [0; FEATURE_LEN + 1]),
             Err(Error::ReportSize {
-                expected: 645,
+                expected: 644,
                 got: 643
             })
         ));
+    }
+
+    #[test]
+    fn win32_seam_rejects_feature_set_counts_other_than_644() {
+        let mut set = [0; FEATURE_LEN + 1];
+        set[1] = 0x03;
+        for count in [0, 643, 645] {
+            let api = FakeIo::new(ExpectedReport::Set, Completion::Pending(count));
+            assert!(matches!(
+                FlashSink::new(&api).write_feature(&set),
+                Err(Error::ReportSize { expected: 644, got }) if got == count
+            ));
+        }
+    }
+
+    #[test]
+    fn win32_seam_rejects_feature_get_counts_other_than_644() {
+        for count in [0, 643, 645] {
+            let api = FakeIo::new(ExpectedReport::Get, Completion::Pending(count));
+            assert!(matches!(
+                FlashSink::new(&api).get_feature(&mut [0; FEATURE_LEN + 1]),
+                Err(Error::ReportSize { expected: 644, got }) if got == count
+            ));
+        }
+    }
+
+    #[test]
+    fn win32_seam_rejects_a_numbered_feature_reply_even_with_a_full_count() {
+        let mut api = FakeIo::new(ExpectedReport::Get, Completion::Pending(644));
+        api.get_report_id = 1;
+        assert!(matches!(
+            FlashSink::new(&api).get_feature(&mut [0; FEATURE_LEN + 1]),
+            Err(Error::Hid(message)) if message.contains("report ID 0x01, expected 0x00")
+        ));
+    }
+
+    #[test]
+    fn win32_seam_accepts_full_writefile_completions() {
+        let mut output = [0; OUTPUT_LEN + 1];
+        output[1] = 0x02;
+        for completion in [Completion::Immediate(65), Completion::Pending(65)] {
+            let api = FakeIo::new(ExpectedReport::Output, completion);
+            FlashSink::new(&api).write_output(&output).unwrap();
+            assert_eq!(
+                *api.trace.borrow(),
+                ["create event", "submit", "wait", "drop event"]
+            );
+        }
     }
 
     #[test]
@@ -921,7 +976,7 @@ mod tests {
                     matches!(attempt.unwrap(), Err(Error::HidDeadline { completion, .. }) if completion.contains("cancellation completed"))
                 ),
                 Completion::Race => assert!(
-                    matches!(attempt.unwrap(), Err(Error::HidDeadline { completion, .. }) if completion.contains("completed after the deadline"))
+                    matches!(attempt.unwrap(), Err(Error::HidDeadline { completion, completed_bytes: Some(644), .. }) if completion.contains("completed after the deadline"))
                 ),
                 _ => assert!(attempt.is_err()),
             }

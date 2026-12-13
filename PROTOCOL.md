@@ -26,11 +26,16 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
   - Input (the reply): `read_timeout` returns **64** bytes with the **command echo at `buf[0]`**; the backend strips the report ID 0 that Windows puts in front.
   - Feature GET: `get_feature_report` with `buf[0] = 0` returns **645**; `buf[0]` stays 0 and the payload is `buf[1..645]`.
   - Reads (`90`, `F2`, `F5`, 125 × `83`) worked with GG, Engine and Prism running: no stale or stray input reports were seen. GG only talks to the keyboard at start-up and when saving.
-- **Exclusive flash host path (awaits hardware verification):**
+- **Exclusive flash host path (hardware checkpoint in progress):**
   - Opens interface 1 with zero sharing and requires HID caps of 65 input, 65 output and
     645 feature bytes, including report ID `00`. Output and input use overlapped Windows
-    `WriteFile` and `ReadFile`. Features use overlapped `IOCTL_HID_SET_FEATURE` and
-    `IOCTL_HID_GET_FEATURE`. A deadline cancels that operation and waits for completion.
+    `WriteFile` and `ReadFile` and require a 65-byte completion, including the report ID.
+    Features use overlapped `IOCTL_HID_SET_FEATURE` and `IOCTL_HID_GET_FEATURE`. Each must
+    complete with 644 bytes transferred, the payload count excluding the report ID. GET must
+    leave ID `00` in the 645-byte buffer. A deadline cancels the operation and waits for completion.
+  - On 2026-12-13 the exclusive dry run observed `IOCTL_HID_SET_FEATURE` complete with 644
+    bytes for the first `83` read request. The previous host count check stopped the dry run
+    before its first feature GET and before any erase.
   - GG's capture shows control SET_REPORT (`bRequest = 9`, `wValue = 0x0200`) with 64
     output payload bytes. Feature reports carry 644 payload bytes on USB. The captures and
     [existing review](REVIEW.md) indicate control output on interface 1 and replies on

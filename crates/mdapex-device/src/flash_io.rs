@@ -115,16 +115,18 @@ impl<D: BoundedReports> FlashSink<D> {
     }
 
     pub(crate) fn get_feature(&mut self, report: &mut [u8; FEATURE_LEN + 1]) -> Result<usize> {
-        let n = self.require_complete(Report::FeatureGet(report))?;
-        // Windows can report the unnumbered payload count while retaining ID 00 in the
-        // buffer. hidapi normalizes this the same way for its Windows feature GET.
-        let n = if n == FEATURE_LEN && report[0] == 0 {
-            FEATURE_LEN + 1
-        } else {
-            n
-        };
-        fixed_size(n, FEATURE_LEN + 1)?;
-        Ok(n)
+        // The unnumbered feature IOCTL counts the payload. The buffer retains ID 00.
+        fixed_size(
+            self.require_complete(Report::FeatureGet(report))?,
+            FEATURE_LEN,
+        )?;
+        if report[0] != 0 {
+            return Err(Error::Hid(format!(
+                "feature GET returned report ID 0x{:02X}, expected 0x00",
+                report[0]
+            )));
+        }
+        Ok(report.len())
     }
 }
 
@@ -137,8 +139,11 @@ impl<D: BoundedReports> HidSink for FlashSink<D> {
     }
 
     fn write_feature(&mut self, report: &[u8; FEATURE_LEN + 1]) -> Result<()> {
-        // IOCTL_HID_SET_FEATURE has no output buffer.
-        fixed_size(self.require_complete(Report::FeatureSet(report))?, 0)
+        // On the Apex, IOCTL_HID_SET_FEATURE reports the payload count even without an output buffer.
+        fixed_size(
+            self.require_complete(Report::FeatureSet(report))?,
+            FEATURE_LEN,
+        )
     }
 
     fn read_input(&mut self, buf: &mut [u8; OUTPUT_LEN + 1], timeout_ms: i32) -> Result<usize> {
@@ -291,7 +296,7 @@ mod tests {
                 Report::FeatureSet(bytes) => {
                     assert_eq!(bytes.len(), 645);
                     assert_eq!(bytes[..3], [0, 0x03, 1]);
-                    Transfer::Complete(0)
+                    Transfer::Complete(644)
                 }
                 Report::FeatureGet(bytes) => {
                     assert_eq!(bytes.len(), 645);

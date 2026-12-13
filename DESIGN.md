@@ -108,10 +108,14 @@ bootloader mode" and exit; there is no code path that opens it.
   **feature-sized** buffer to `HidD_SetOutputReport`, so it is excluded.
 - Flash requires HidP caps **65 input / 65 output / 645 feature** on the opened configuration
   collection. Output and input use overlapped `WriteFile` and `ReadFile`, with ID `00` as the
-  first byte. Feature SET uses overlapped `DeviceIoControl(IOCTL_HID_SET_FEATURE)` with the
+  first byte, and require **65 bytes transferred** including that ID. Feature SET uses
+  overlapped `DeviceIoControl(IOCTL_HID_SET_FEATURE)` with the
   **645-byte input** buffer. Feature GET uses `IOCTL_HID_GET_FEATURE` with the **645-byte
-  output** buffer and ID `00`. Unnumbered Windows feature GET can count the 644 data bytes
-  while retaining the ID in the buffer.
+  output** buffer and must leave ID `00` in the first byte. Both feature IOCTLs must report
+  **644 bytes transferred**, excluding the report ID. The 2026-12-13 exclusive dry run
+  observed that count for `IOCTL_HID_SET_FEATURE` on the first `83` request. The previous
+  count check stopped before the feature GET and before any erase. The GET count follows
+  hidapi 2.6.7's Windows backend, which adds the leading zero byte to the raw count.
 - The report ID is a Windows buffer byte. GG's captured control transfers carry **64 output**
   or **644 feature** payload bytes on USB. Generic input via hidapi strips ID zero. The
   exclusive flash sink validates the ID and host report size.
