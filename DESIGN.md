@@ -213,13 +213,17 @@ Layered so that no single bug reaches flash.
    differs from the current rollback backup. Explicit recovery can use the supplied
    verified backup when the damaged target is unreadable. New manifests record the USB serial
    or, when absent, the Windows configuration interface instance path. A missing or different
-   unit identifier refuses identity and recovery.
+   unit identifier refuses identity and recovery. A path-backed identifier requires the same
+   Windows host and USB port. The operator must confirm the physical keyboard because a
+   replacement on that port can have the same identifier and peer images.
 6. **Pre-flight on the intended blob.** Require CRC, schemas and FF padding. An identity or
    restore must reproduce all 12500 bytes of its source. Library edits pass the declared
    field ranges to the pre-flight change check. The CLI prints the exact command headers,
    report lengths, padding and per-chunk data CRCs before sending.
 7. **Explicit consent.** `mdapex flash identity --slot N` reads the keyboard, verifies the backup
    and previews the write, recording the selected slot and absolute folder in a sidecar.
+   The preview exposes report data only. Hardware identity execution requires the baseline,
+   including when a caller submits an unchanged profile through the library edit API.
    Identity mutation requires
    `mdapex flash --write identity --slot N --baseline <dry-run-folder>`. All five fresh images
    must match the baseline byte for byte, and the preview sidecar must name that slot and
@@ -230,7 +234,10 @@ Layered so that no single bug reaches flash.
    500 bytes at least 15 ms apart. Send `B1 <index>`, require `B1 00` and record reply bytes
    2 and 3. Read the target back with `83`, then reread all five slots and compare every byte
    with the intended target and the four expected images. The sweep visits every slot even
-   after a byte mismatch. A transport fault can terminate the sweep. For library edits,
+   after a byte mismatch. Transport loss ends the sweep and retains observed failures.
+   Verification checks interrupt input around each feature exchange and observes another
+   50 ms of interrupt silence before accepting a result or retrying. Wrong feature reply
+   opcodes and unexpected input stop the operation. For library edits,
    only a current active-slot assertion naming the
    written slot allows both `B2` and `34 00` after verification. A follow-up failure leaves
    the verified flash image in place. M4 CLI identity and restore end at verification.

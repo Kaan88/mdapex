@@ -17,10 +17,11 @@ sinks. Run this procedure on hardware only after an independent review of the br
 
 ## Required pre-erase STOP gate
 
-Use the candidate build for every step. Keep GG and all other HID clients closed. In a separate
-PowerShell window, list capture interfaces, then start a fresh capture on the USBPcap interface
-for the keyboard. The operator must select the correct root hub. Save captures outside the
-repository and stop each capture cleanly with Ctrl+C.
+Use the candidate build for every step. Keep GG and all other HID clients closed. Save captures
+outside the repository and stop each capture cleanly with Ctrl+C. List interfaces with
+`tshark -D`. Use USBPcapCMD's device list to locate the root hub for `1038:1628`, or make a short
+read-only replug capture on each candidate USBPcap interface until this descriptor filter matches.
+Record that interface, the bus and the assigned device address.
 
 ```powershell
 $tshark = 'C:\Program Files\Wireshark\tshark.exe'
@@ -28,28 +29,58 @@ $tshark = 'C:\Program Files\Wireshark\tshark.exe'
 $usbpcap = Read-Host 'USBPcap interface number from the list'
 $capture = Read-Host 'Absolute path for a new .pcapng capture outside the repository'
 & $tshark -i $usbpcap -w $capture
+# Stop with Ctrl+C after reconnect, then identify the device in the saved capture.
+& $tshark -r $capture -Y 'usb.idVendor == 0x1038 && usb.idProduct == 0x1628' -T fields -e frame.number -e usb.bus_id -e usb.device_address
 ```
+
+Start separate captures on that USBPcap interface for `info`, the exclusive dry run, and the
+identity write. Use the bus and device address for that connection in each filter. If the
+device re-enumerates, confirm its new address by descriptor before analyzing the capture.
+
+```powershell
+$bus = Read-Host 'Keyboard USB bus from the capture'
+$device = Read-Host 'Keyboard USB device address from the capture'
+$kbd = "usb.bus_id == $bus && usb.device_address == $device"
+$output = "$kbd && usb.setup.bRequest == 0x09 && usb.setup.wValue == 0x0200 && usb.setup.wIndex == 1 && usb.setup.wLength == 64"
+$featureSet = "$kbd && usb.setup.bRequest == 0x09 && usb.setup.wValue == 0x0300 && usb.setup.wIndex == 1 && usb.setup.wLength == 644"
+$featureGet = "$kbd && usb.setup.bRequest == 0x01 && usb.setup.wValue == 0x0300 && usb.setup.wIndex == 1 && usb.setup.wLength == 644"
+$featureData = "$kbd && usb.transfer_type == 0x02 && usb.request_in && usb.data_len == 644"
+$input82 = "$kbd && usb.transfer_type == 0x01 && usb.endpoint_address == 0x82 && usb.data_len == 64"
+$interruptOut = "$kbd && usb.transfer_type == 0x01 && usb.endpoint_address.direction == 0"
+foreach ($filter in @($output, $featureSet, $featureGet, $featureData, $input82, $interruptOut)) {
+    & $tshark -r $capture -Y $filter -T fields -e frame.number -e usb.request_in -e usb.response_in -e usb.setup.wLength -e usb.data_len
+}
+# Inspect the complete traffic and the opcode at the start of each HID payload.
+& $tshark -r $capture -Y $kbd -V -x
+```
+
+Use `usb.setup.wLength` for the HID payload length. USBPcap can show 72 bytes for an output SET
+or 652 for a feature SET when the 8-byte setup is included. Feature GET has an 8-byte request
+setup and a separate 644-byte response. Match its request and response frame numbers using
+`usb.response_in` and `usb.request_in`. The interrupt OUT filter must return no packets.
 
 1. Capture `mdapex info` using the generic hidapi path. Require `90`, `F2` and `F5` on the
    keyboard's interface 1 as control SET_REPORT (`bRequest = 0x09`, `wValue = 0x0200`,
    `wIndex = 1`). Each must carry exactly **64 USB payload bytes**, starting with the opcode.
    The replies must be 64 bytes on interrupt IN `0x82`. The Windows WriteFile buffers are
    65 bytes including report ID `00`. The GG captures show control SET_REPORT, and the
-   repository review infers that interface 1 lacks interrupt OUT. Accept the captured control
-   form for this gate. If interrupt OUT appears, stop and collect the configuration descriptor
-   on a replug for review before accepting a different transfer path.
+   configuration interface has only interrupt IN `0x82`. An interrupt OUT transfer is a STOP
+   condition. Preserve the capture and its descriptor evidence for review.
 2. Run `mdapex dump --out <baseline-folder>` and `mdapex verify-backup <baseline-folder>`.
    Record firmware, layout, region and unit ID. Require all five 12500-byte images to verify.
    The manifest records a USB serial if available, otherwise the Windows configuration
-   interface instance path. Keep the same connection and Windows instance when using a
-   path-backed backup.
+   interface instance path. For a `path:` unit ID, keep the same Windows host, USB port and
+   physical keyboard.
 3. Capture `mdapex flash identity --slot N` through the **exclusive flash transport**.
    Expect read-only traffic consisting of `90`, the `F2`/`F5` metadata queries, and exactly
-   125 `83` feature SET/GET pairs (25 per slot). Require **645 bytes per Windows feature buffer**
-   including report ID `00`, corresponding to **644 USB payload bytes** on interface 1.
-   USBPcap shows the USB payload. Feature SET_REPORT uses `wValue = 0x0300`, and the reads
-   return the `83` echo, status and the 500-byte chunks. Require no erase, write, validation
-   or volatile reports. Run `mdapex verify-backup <dry-run-folder>`, compare all five complete
+   125 `83` feature SET/GET pairs (25 per slot). Require the same control SET_REPORT and
+   `0x82` replies for `90`, `F2` and `F5` as in the `info` capture. Pair each `83` feature
+   SET_REPORT (`bRequest = 0x09`, `wValue = 0x0300`) with the next feature GET_REPORT
+   (`bRequest = 0x01`, `wValue = 0x0300`) and its linked 644-byte response. The response
+   starts with the `83` echo and status, followed by a 500-byte chunk. Both requests use
+   interface 1 and `wLength = 644`. The Windows feature buffer is 645 bytes including report
+   ID `00`. Require no erase, write, validation or volatile reports.
+   Run `mdapex verify-backup <dry-run-folder>`, compare all five complete
    images with the baseline, and confirm that `identity-preview.txt` records slot N and the
    dry-run folder.
 4. Check the dry-run plan. The file byte is `0x80 + N`. `B1` takes the slot index N.
@@ -68,7 +99,7 @@ differs. Save the evidence for review. Proceed to the identity write only after 
 
 ## Identity write
 
-1. Run `mdapex flash --write identity --slot N --baseline <dry-run-folder>` once. All five
+1. In its own USBPcap capture, run `mdapex flash --write identity --slot N --baseline <dry-run-folder>` once. All five
    fresh images must match the dry-run backup byte for byte. Keep the fresh backup path
    and exact recovery command that the tool prints and flushes before erase.
 2. Expect a successful erase reply `02 00`, 25 paced feature SETs with no replies, and
@@ -96,8 +127,9 @@ taking any further action.
 | Erase send or reply fails, times out, or has nonzero status | The erase may have happened. The tool skips the chunks and stops automatic mutation. |
 | A chunk send fails | The tool reports the byte offset. An uncertain delivery stops automatic mutation. A known-unsent refusal can trigger a verified retry. |
 | `B1` fails, times out, or has nonzero status | Automatic mutation stops. Record the reply bytes when present. |
-| Target read-back differs after `B1 00` | The tool still checks all five slots. It can retry only if all four peers verify. |
-| Any peer differs or cannot be read | The tool reports every peer failure and retains earlier diagnostics. It stops all writes. Review with read-only checks. |
+| Target read-back differs after `B1 00` | The tool attempts the five-slot sweep and can retry only if all four peers verify. Transport loss ends the sweep. |
+| A peer differs or cannot be read | The tool reports the failures it observed and retains earlier diagnostics. Transport loss ends the sweep immediately. Writes stop. Review with read-only checks. |
+| Wrong feature reply opcode or unexpected interrupt input during verification | Automatic mutation stops and the session closes. The tool prints the unexpected opcode or raw interrupt packet in hex. |
 | A report deadline, ambiguous delivery, unexpected input, sharing failure or SteelSeries detection after erase | The tool ends automatic mutation and closes the exclusive handle after settling any pending I/O. Use read-only checks before considering explicit recovery. |
 | Automatic restore verifies | The tool returns a failed identity result, reports recovery, and leaves the session read-only. |
 | Automatic restore fails or an outcome is ambiguous | The tool stops and prints the exact explicit restore command. The target may be incomplete. |
@@ -106,8 +138,12 @@ taking any further action.
 For operator-directed recovery after an ambiguous outcome:
 
 1. With GG and every other client closed, reconnect the same physical keyboard and run
-   `mdapex info`. Require the expected configuration interface and matching firmware, layout,
-   and region. Stop if the device is missing, in bootloader mode, or a different keyboard.
+   `mdapex info --from <pre-write-backup>`. Compare the printed recorded and current unit IDs.
+   Require the expected configuration interface and matching firmware, layout, and region.
+   For a `path:` ID, require the same Windows host, USB port and physical keyboard. A
+   replacement keyboard on the same port with identical peer slots can pass the software
+   comparison. The operator must confirm the same physical unit. Stop if the device is
+   missing, in bootloader mode, or a different keyboard.
 2. Verify the original source with `mdapex verify-backup <pre-write-backup>`. If a read-only dump
    completes, compare **all five** files byte for byte. If they already match, stop and skip
    recovery. Any non-target difference blocks recovery. If the target prevents a full dump,

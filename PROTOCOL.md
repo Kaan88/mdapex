@@ -10,6 +10,9 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
 
 ## Transport ✅
 - HID interface with usage page `0xFFC0`, usage `0x0001` (USB **interface 1**). Report ID is **0** for everything.
+- The saved startup descriptors for `1038:1628` show `iSerialNumber = 0` and a single endpoint
+  on interface 1, interrupt IN `0x82`. The backup's Windows instance path binds to a port.
+  The operator must confirm the physical unit when recovering from a path-backed backup.
 - Two report types:
   - **Feature** reports, 644 data bytes (645 with ID): `SET_REPORT wValue=0x0300 wIndex=1`.
   - **Output/input** reports ("HIDIO"), 64 data bytes (65 with ID): `wValue=0x0200`.
@@ -79,6 +82,8 @@ The M4 writer sends the first three steps through the flash gate. It allows up t
 `02 00`, requires status `00` for both output replies, and prints the two uninterpreted
 bytes from `B1`. Afterward it reads the target and then all five slots with `83`. The M4
 CLI sequence ends with verification and leaves any reload to a separate operator command.
+During verification, an `83` GET response with a different opcode or interrupt input
+during read-back or the final 50 ms quiet check stops the session.
 Erase and `B1` replies lack a slot or attempt identifier. If either exchange is ambiguous,
 including timeout or nonzero status, mdapex stops automatic mutation. A report deadline,
 competing client or uncertain delivery after erase also stops it. Erase requires at least

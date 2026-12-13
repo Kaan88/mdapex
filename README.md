@@ -47,6 +47,8 @@ Slots are indexed 0–4. There is no active-profile reload in the flash sequence
 `mdapex live --write reload --active-slot N` separately if you intend to reload it and know
 which slot is active. The first run requires the capture, exclusive dry run and volatile
 checks in the [M4 hardware test plan](docs/m4-test-plan.md) before erase.
+Use `mdapex info --from <backup-folder>` to display the current and recorded unit IDs
+before recovery.
 
 ## Next on the PC
 
