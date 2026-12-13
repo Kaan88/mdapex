@@ -19,6 +19,16 @@ pub(crate) mod sealed {
 
         fn close_flash(&mut self) {}
 
+        fn requires_identity_baseline(&self) -> bool {
+            true
+        }
+
+        fn require_verification_quiet(&mut self, _duration: Duration) -> Result<()> {
+            Err(Error::Refused(
+                "flash requires the exclusive transport".into(),
+            ))
+        }
+
         fn require_flash_quiet(&mut self, _duration: Duration) -> Result<()> {
             Err(Error::Refused(
                 "flash requires the exclusive transport".into(),
@@ -292,20 +302,44 @@ pub(crate) enum ReplyPolicy {
 
 /// Fail on unsolicited traffic, including input queued before the observation started.
 pub(crate) fn require_quiet_raw(io: &mut impl RawIo, duration: Duration) -> Result<()> {
+    if let Some(bytes) = quiet_input(io, duration)? {
+        return Err(Error::FlashInput {
+            command: None,
+            received: input_payload(&bytes, bytes.len())
+                .ok()
+                .map(|report| report[0]),
+            before_send: true,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn require_verification_quiet_raw(
+    io: &mut impl RawIo,
+    duration: Duration,
+) -> Result<()> {
+    match quiet_input(io, duration)? {
+        Some(bytes) => Err(Error::UnexpectedFlashPacket(bytes)),
+        None => Ok(()),
+    }
+}
+
+fn quiet_input(io: &mut impl RawIo, duration: Duration) -> Result<Option<Vec<u8>>> {
     let mut buf = [0u8; OUTPUT_LEN + 1];
     let deadline = Instant::now() + duration;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let n = io.read_input(&mut buf, remaining.as_millis().max(1) as i32)?;
+        let timeout_ms = if duration.is_zero() {
+            0
+        } else {
+            remaining.as_millis().max(1) as i32
+        };
+        let n = io.read_input(&mut buf, timeout_ms)?;
         if n != 0 {
-            return Err(Error::FlashInput {
-                command: None,
-                received: input_payload(&buf, n).ok().map(|report| report[0]),
-                before_send: true,
-            });
+            return Ok(Some(buf[..n.min(buf.len())].to_vec()));
         }
         if Instant::now() >= deadline {
-            return Ok(());
+            return Ok(None);
         }
     }
 }

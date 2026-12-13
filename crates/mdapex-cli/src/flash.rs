@@ -4,9 +4,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use mdapex_device::backup::crc32;
-use mdapex_device::write::{ATTEMPTS, PreparedFlash, RESTORE_ATTEMPTS};
-use mdapex_device::{Error, FlashWriter, Transport};
+use mdapex_device::backup::{Backup, crc32};
+use mdapex_device::write::{ATTEMPTS, FlashReports, RESTORE_ATTEMPTS};
+use mdapex_device::{Error, FlashWriter};
 use mdapex_proto::flash::{CHUNK_LEN, Slot};
 
 use crate::Result;
@@ -85,6 +85,13 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
         Action::Identity { baseline: None, .. } if write => {
             return Err("identity writes require --baseline <dry-run-backup>".into());
         }
+        Action::Identity {
+            baseline: Some(_), ..
+        } if !write => {
+            return Err(
+                "--baseline is for identity writes. A dry run creates its own baseline.".into(),
+            );
+        }
         Action::Identity { slot, baseline } => (slot, baseline, None),
         Action::Restore { slot, from } if write => (slot, None, Some(std::path::absolute(from)?)),
         Action::Restore { .. } => {
@@ -104,41 +111,39 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
         eprintln!("Checking the write gate and backing up all five onboard slots.");
         open(&backup, &created, &tool)?
     };
+    let current_unit = writer.current_unit_id().map(str::to_owned);
+    if !write {
+        let preview = writer.prepare_identity_preview(slot)?;
+        let mut out = io::stdout().lock();
+        write_backup_header(&mut out, preview.backup())?;
+        write_unit_ids(
+            &mut out,
+            preview.backup().info().device.unit_id.as_deref(),
+            current_unit.as_deref(),
+        )?;
+        write_plan(&mut out, preview.reports())?;
+        writeln!(out, "Dry run complete. No flash mutation sent.")?;
+        out.flush()?;
+        return Ok(());
+    }
     let plan = if let Some(from) = &source {
         writer.prepare_restore(slot, from)?
-    } else if let Some(baseline) = baseline {
-        writer.prepare_identity_from_baseline(slot, &baseline)?
     } else {
-        writer.prepare_identity_preview(slot)?
+        writer.prepare_identity_from_baseline(
+            slot,
+            &baseline.expect("identity write requires a baseline"),
+        )?
     };
     {
         let mut out = io::stdout().lock();
-        writeln!(
-            out,
-            "Firmware {}. Verified backup in {}",
-            plan.recovery_backup().info().device.firmware,
-            plan.recovery_backup().dir().display()
-        )?;
-        if plan
-            .recovery_backup()
-            .info()
-            .device
-            .unit_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("path:"))
-        {
-            writeln!(
-                out,
-                "USB serial unavailable. Using the configuration interface instance path."
-            )?;
-        }
+        write_backup_header(&mut out, plan.recovery_backup())?;
         if let Some(error) = plan.target_read_error() {
             writeln!(
                 out,
                 "Pre-restore read of target slot {index} failed ({error}). All four peers must verify before erase."
             )?;
         }
-        write_plan(&mut out, &plan)?;
+        write_plan(&mut out, plan.reports())?;
         if source.is_some() {
             writeln!(
                 out,
@@ -150,43 +155,72 @@ fn run_inner(write: bool, action: Action) -> Result<()> {
                 "Identity allows up to {ATTEMPTS} write attempts and {RESTORE_ATTEMPTS} automatic restores when results are unambiguous."
             )?;
         }
-        if write {
-            write_recovery_notice(&mut out, index, plan.recovery_backup().dir())?;
-        } else {
-            writeln!(out, "Dry run complete. No flash mutation sent.")?;
-            out.flush()?;
-        }
+        write_recovery_notice(
+            &mut out,
+            index,
+            plan.recovery_backup().dir(),
+            plan.recovery_backup().info().device.unit_id.as_deref(),
+            current_unit.as_deref(),
+        )?;
     }
-    if write {
-        eprintln!(
-            "Rechecking the backup, the required slot reads and interface quiet before erase."
-        );
-        let written = match plan.execute() {
-            Err(error @ Error::RestoreUnneeded { .. }) => {
-                println!("{error}");
-                return Ok(());
-            }
-            result => result?,
-        };
-        let (a, b) = written.validation;
-        // Sending and verifying have finished by the time this receipt is printed.
-        for failure in &written.failures {
-            println!("{failure}");
+    eprintln!("Rechecking the backup, the required slot reads and interface quiet before erase.");
+    let written = match plan.execute() {
+        Err(error @ Error::RestoreUnneeded { .. }) => {
+            println!("{error}");
+            return Ok(());
         }
-        println!(
-            "Erase acknowledged and all 25 chunks sent on attempt {}.",
-            written.attempts
-        );
-        println!("B1 accepted the slot. Reply bytes 2 and 3 were {a:02X} {b:02X}.");
-        println!(
-            "Slot {index} matched all 12500 bytes. The five-slot reread verified the target and the four other slots."
-        );
-        println!("The active profile was not reloaded.");
+        result => result?,
+    };
+    let (a, b) = written.validation;
+    // Sending and verifying have finished by the time this receipt is printed.
+    for failure in &written.failures {
+        println!("{failure}");
+    }
+    println!(
+        "Erase acknowledged and all 25 chunks sent on attempt {}.",
+        written.attempts
+    );
+    println!("B1 accepted the slot. Reply bytes 2 and 3 were {a:02X} {b:02X}.");
+    println!(
+        "Slot {index} matched all 12500 bytes. The five-slot reread verified the target and the four other slots."
+    );
+    println!("The active profile was not reloaded.");
+    Ok(())
+}
+
+fn write_backup_header(out: &mut impl Write, backup: &Backup) -> io::Result<()> {
+    writeln!(
+        out,
+        "Firmware {}. Verified backup in {}",
+        backup.info().device.firmware,
+        backup.dir().display()
+    )
+}
+
+pub(crate) fn write_unit_ids(
+    out: &mut impl Write,
+    recorded: Option<&str>,
+    current: Option<&str>,
+) -> io::Result<()> {
+    writeln!(out, "Recorded unit {}", recorded.unwrap_or("(unavailable)"))?;
+    writeln!(out, "Current unit {}", current.unwrap_or("(unavailable)"))?;
+    if current.is_some_and(|id| id.starts_with("path:")) {
+        writeln!(
+            out,
+            "USB serial unavailable. Using the Windows configuration interface instance path."
+        )?;
     }
     Ok(())
 }
 
-fn write_recovery_notice(out: &mut impl Write, index: u8, backup: &Path) -> io::Result<()> {
+fn write_recovery_notice(
+    out: &mut impl Write,
+    index: u8,
+    backup: &Path,
+    recorded: Option<&str>,
+    current: Option<&str>,
+) -> io::Result<()> {
+    write_unit_ids(out, recorded, current)?;
     writeln!(
         out,
         "Recovery command if the operation is interrupted\n  {}",
@@ -196,7 +230,7 @@ fn write_recovery_notice(out: &mut impl Write, index: u8, backup: &Path) -> io::
 }
 
 /// The displayed headers and data checksums come from the same fixed image used by execute.
-fn write_plan(out: &mut impl Write, plan: &PreparedFlash<'_, impl Transport>) -> io::Result<()> {
+fn write_plan(out: &mut impl Write, plan: FlashReports<'_>) -> io::Result<()> {
     let erase = plan.erase_report();
     writeln!(
         out,
@@ -329,13 +363,18 @@ mod tests {
         }
         let mut out = Output::default();
         let backup = Path::new(r"C:\Backups\pre-write");
-        write_recovery_notice(&mut out, 3, backup).unwrap();
+        write_recovery_notice(
+            &mut out,
+            3,
+            backup,
+            Some("path:instance"),
+            Some("path:instance"),
+        )
+        .unwrap();
         assert!(out.flushed);
-        assert!(
-            String::from_utf8(out.bytes)
-                .unwrap()
-                .contains(&restore_command(3, backup))
-        );
+        let output = String::from_utf8(out.bytes).unwrap();
+        assert!(output.contains(&restore_command(3, backup)));
+        assert!(output.contains("Recorded unit path:instance\nCurrent unit path:instance"));
     }
 
     #[test]

@@ -93,6 +93,10 @@ impl<T: Transport> Keyboard<T> {
         self.transport.require_flash_quiet(duration)
     }
 
+    pub(crate) fn require_verification_quiet(&mut self, duration: Duration) -> Result<()> {
+        self.transport.require_verification_quiet(duration)
+    }
+
     pub fn new(transport: T, pacing: Pacing) -> Self {
         Keyboard {
             transport,
@@ -207,10 +211,24 @@ impl<T: Transport> Keyboard<T> {
     /// Returns the 12500-byte slot image as stored, unvalidated, so a damaged slot can still be
     /// backed up. Parse it with [`mdapex_proto::profile::Profile::parse`].
     pub fn read_slot(&mut self, slot: Slot) -> Result<Vec<u8>> {
+        self.read_slot_impl(slot, false)
+    }
+
+    pub(crate) fn verify_flash_slot(&mut self, slot: Slot) -> Result<Vec<u8>> {
+        self.read_slot_impl(slot, true)
+    }
+
+    fn read_slot_impl(&mut self, slot: Slot, flash_verification: bool) -> Result<Vec<u8>> {
         let mut image = Vec::with_capacity(IMAGE_LEN);
         for offset in chunk_offsets() {
+            if flash_verification {
+                self.require_verification_quiet(Duration::ZERO)?;
+            }
             self.set_feature(&command::flash_read(slot, offset))?;
             let reply = self.get_feature()?;
+            if flash_verification {
+                self.require_verification_quiet(Duration::ZERO)?;
+            }
             image.extend_from_slice(command::parse_flash_read(&reply)?);
         }
         debug_assert_eq!(image.len(), IMAGE_LEN);

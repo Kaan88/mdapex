@@ -76,6 +76,7 @@ pub(crate) fn finish_pending(
     }
     Err(Error::HidDeadline {
         operation: name,
+        completed_bytes: completion.as_ref().ok().copied(),
         completion: match completion {
             Ok(n) => format!("completed after the deadline with {n} bytes"),
             Err(error) => format!("cancellation {cancel:?}, completion {error}"),
@@ -108,6 +109,7 @@ impl<D: BoundedReports> FlashSink<D> {
             Transfer::CanceledAtDeadline => Err(Error::HidDeadline {
                 operation,
                 completion: "cancellation completed".into(),
+                completed_bytes: None,
             }),
         }
     }
@@ -141,14 +143,30 @@ impl<D: BoundedReports> HidSink for FlashSink<D> {
 
     fn read_input(&mut self, buf: &mut [u8; OUTPUT_LEN + 1], timeout_ms: i32) -> Result<usize> {
         let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
-        match self.transfer(Report::Input(buf), timeout)? {
+        let transfer = self
+            .transfer(Report::Input(buf), timeout)
+            .map_err(|error| match error {
+                Error::HidDeadline {
+                    operation,
+                    completion,
+                    completed_bytes: Some(n),
+                } if n > 0 => Error::HidDeadline {
+                    operation,
+                    completion: format!(
+                        "{completion}. Interrupt input [{:02X?}]",
+                        &buf[..n.min(buf.len())]
+                    ),
+                    completed_bytes: Some(n),
+                },
+                error => error,
+            })?;
+        match transfer {
             // Empty polls and expired reply waits have no pending buffers after cancellation.
             Transfer::CanceledAtDeadline => Ok(0),
             Transfer::Complete(n) => {
-                fixed_size(n, OUTPUT_LEN + 1)?;
-                if buf[0] != 0 {
-                    return Err(Error::Hid(
-                        "configuration input report ID was not 00".into(),
+                if n != OUTPUT_LEN + 1 || buf[0] != 0 {
+                    return Err(Error::UnexpectedFlashPacket(
+                        buf[..n.min(buf.len())].to_vec(),
                     ));
                 }
                 Ok(n)
@@ -232,6 +250,30 @@ mod tests {
         assert_eq!(
             finish_pending(&mut Completed, "output", TRANSFER_TIMEOUT, |_| false).unwrap(),
             Transfer::Complete(65)
+        );
+    }
+
+    #[test]
+    fn interrupt_input_completed_during_cancellation_is_reported_in_hex() {
+        struct LateInput;
+        impl BoundedReports for LateInput {
+            fn transfer(&mut self, report: Report<'_>, _: Duration) -> Result<Transfer> {
+                let Report::Input(buf) = report else {
+                    panic!("expected an input poll")
+                };
+                buf[..4].copy_from_slice(&[0, 0xB1, 0, 0xAB]);
+                Err(Error::HidDeadline {
+                    operation: "input ReadFile",
+                    completion: "completed after the deadline".into(),
+                    completed_bytes: Some(buf.len()),
+                })
+            }
+        }
+        let error = FlashSink::new(LateInput)
+            .read_input(&mut [0; OUTPUT_LEN + 1], 0)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::HidDeadline { completion, .. } if completion.contains("[00, B1, 00, AB"))
         );
     }
 

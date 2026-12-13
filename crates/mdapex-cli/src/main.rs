@@ -8,7 +8,7 @@ mod live;
 mod show;
 mod time;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -33,8 +33,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Firmware version, layout and region.
-    Info,
+    /// Firmware version, layout, region and unit identifier.
+    Info {
+        /// Also display the recorded unit identifier from this verified backup.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
     /// Read all five onboard profiles into a backup folder (slot0.bin .. slot4.bin + manifest.txt).
     Dump {
         /// Folder to write to (default: %APPDATA%\mdapex\backups\<UTC timestamp>). Must not
@@ -116,18 +120,28 @@ fn open_live() -> Result<LiveKeyboard<HidTransport>> {
     Err(NOT_WINDOWS.into())
 }
 
-fn info() -> Result<()> {
+fn info(from: Option<&Path>) -> Result<()> {
+    let backup = from.map(mdapex_device::backup::Backup::load).transpose()?;
     let mut kb = open()?;
     println!("firmware {}", kb.firmware_version()?);
     println!("layout   {}", kb.layout()?);
     println!("region   {}", kb.region()?);
+    if let Some(backup) = backup {
+        flash::write_unit_ids(
+            &mut std::io::stdout().lock(),
+            backup.info().device.unit_id.as_deref(),
+            kb.unit_id(),
+        )?;
+    } else {
+        println!("Current unit {}", kb.unit_id().unwrap_or("(unavailable)"));
+    }
     Ok(())
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.command {
-        Command::Info => info(),
+        Command::Info { from } => info(from.as_deref()),
         Command::Dump { out } => dump::run(out),
         Command::VerifyBackup { dir } => dump::verify(&dir),
         Command::Show { file, slot, oled } => show::run(file, slot, oled),

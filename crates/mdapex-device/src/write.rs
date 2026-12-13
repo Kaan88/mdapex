@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use mdapex_proto::command::{Feature, Output};
+use mdapex_proto::command::{Feature, Output, ReplyError};
 use mdapex_proto::edit::{Change, Edit, preflight};
 use mdapex_proto::flash::{CHUNK_LEN, Slot, chunk_offsets};
 use mdapex_proto::flash_write::{self, ERASE_TIMEOUT_MS};
@@ -63,6 +63,36 @@ impl FlashPermit {
 }
 
 /// A gated session and its original and last verified slot images.
+#[cfg_attr(
+    windows,
+    doc = r#"
+Hardware identity requires a baseline.
+
+```compile_fail
+use mdapex_device::{FlashHid, FlashWriter};
+use mdapex_proto::flash::Slot;
+fn bypass(writer: &mut FlashWriter<FlashHid>) {
+    writer.prepare_identity(Slot::Slot0).unwrap().execute().unwrap();
+}
+```
+
+The writer cannot lend or release its hardware live session.
+
+```compile_fail
+use mdapex_device::{FlashHid, FlashWriter};
+fn bypass(writer: &mut FlashWriter<FlashHid>) {
+    writer.live().clear_volatile().unwrap();
+}
+```
+
+```compile_fail
+use mdapex_device::{FlashHid, FlashWriter};
+fn bypass(writer: FlashWriter<FlashHid>) {
+    writer.into_live().clear_volatile().unwrap();
+}
+```
+"#
+)]
 pub struct FlashWriter<T: Transport> {
     live: LiveKeyboard<T>,
     backup: Backup,
@@ -99,6 +129,18 @@ fn open_flash_live() -> Result<LiveKeyboard<FlashHid>> {
 }
 
 impl FlashWriter<MockTransport> {
+    pub fn prepare_identity(&mut self, slot: Slot) -> Result<PreparedFlash<'_, MockTransport>> {
+        self.prepare_identity_inner(slot, None)
+    }
+
+    pub fn live(&mut self) -> &mut LiveKeyboard<MockTransport> {
+        &mut self.live
+    }
+
+    pub fn into_live(self) -> LiveKeyboard<MockTransport> {
+        self.live
+    }
+
     pub fn begin(
         live: LiveKeyboard<MockTransport>,
         backup_dir: &Path,
@@ -129,6 +171,7 @@ pub enum FlashStep {
     Validate,
     ReadBack,
     Recheck(Slot),
+    VerificationQuiet,
 }
 
 impl fmt::Display for FlashStep {
@@ -139,6 +182,7 @@ impl fmt::Display for FlashStep {
             Self::Validate => f.write_str("validation (B1) after all 25 chunks"),
             Self::ReadBack => f.write_str("target read-back (83) after B1"),
             Self::Recheck(slot) => write!(f, "five-slot comparison at slot {}", slot.index()),
+            Self::VerificationQuiet => f.write_str("final verification input check"),
         }
     }
 }
@@ -161,6 +205,53 @@ pub struct PreparedFlash<'a, T: Transport> {
     source: Option<Backup>,
     baseline: Option<Backup>,
     target_read_error: Option<Error>,
+}
+
+/// A dry-run description. Its reports can be displayed or inspected.
+///
+/// ```compile_fail
+/// use mdapex_device::write::IdentityPreview;
+/// fn bypass(preview: IdentityPreview<'_>) {
+///     preview.execute().unwrap();
+/// }
+/// ```
+pub struct IdentityPreview<'a> {
+    backup: &'a Backup,
+    slot: Slot,
+    image: Vec<u8>,
+}
+
+impl IdentityPreview<'_> {
+    pub fn backup(&self) -> &Backup {
+        self.backup
+    }
+
+    pub fn reports(&self) -> FlashReports<'_> {
+        FlashReports {
+            slot: self.slot,
+            image: &self.image,
+        }
+    }
+}
+
+/// The immutable reports displayed for a preview or a prepared operation.
+pub struct FlashReports<'a> {
+    slot: Slot,
+    image: &'a [u8],
+}
+
+impl FlashReports<'_> {
+    pub fn erase_report(&self) -> Output {
+        flash_write::erase(self.slot)
+    }
+
+    pub fn chunk_reports(&self) -> impl Iterator<Item = (u32, Feature)> + '_ {
+        chunks(self.image, self.slot)
+    }
+
+    pub fn validate_report(&self) -> Output {
+        flash_write::validate_profile(self.slot)
+    }
 }
 
 impl<T: Transport> FlashWriter<T> {
@@ -207,12 +298,8 @@ impl<T: Transport> FlashWriter<T> {
         &self.backup
     }
 
-    pub fn live(&mut self) -> &mut LiveKeyboard<T> {
-        &mut self.live
-    }
-
-    pub fn into_live(self) -> LiveKeyboard<T> {
-        self.live
+    pub fn current_unit_id(&self) -> Option<&str> {
+        self.live.unit_id()
     }
 
     pub fn stopped(&self) -> Option<&str> {
@@ -272,6 +359,17 @@ impl<T: Transport> FlashWriter<T> {
         let base = parse_slot(slot, &current)?;
         let changes =
             preflight(&base, new.as_bytes(), edits).map_err(|e| Error::Preflight(e.to_string()))?;
+        if changes.is_empty()
+            && self
+                .live
+                .keyboard_mut()
+                .transport()
+                .requires_identity_baseline()
+        {
+            return Err(Error::Preflight(
+                "unchanged profiles require an identity baseline".into(),
+            ));
+        }
         self.checkpoint_expected()?;
         Ok(PreparedFlash {
             writer: self,
@@ -284,13 +382,9 @@ impl<T: Transport> FlashWriter<T> {
         })
     }
 
-    pub fn prepare_identity(&mut self, slot: Slot) -> Result<PreparedFlash<'_, T>> {
-        self.prepare_identity_inner(slot, None)
-    }
-
     /// Save the dry-run slot selection alongside the fresh backup. Use the image already
     /// read for the snapshot so preview performs exactly one full read of each slot.
-    pub fn prepare_identity_preview(&mut self, slot: Slot) -> Result<PreparedFlash<'_, T>> {
+    pub fn prepare_identity_preview(&self, slot: Slot) -> Result<IdentityPreview<'_>> {
         self.live.gate()?;
         if self.recovery_slot.is_some() {
             return Err(Error::Refused(
@@ -308,14 +402,10 @@ impl<T: Transport> FlashWriter<T> {
         }
         let image = exact_image(slot, self.backup.image(slot))?;
         self.backup.record_preview(slot)?;
-        Ok(PreparedFlash {
-            writer: self,
+        Ok(IdentityPreview {
+            backup: &self.backup,
             slot,
             image,
-            changes: Vec::new(),
-            source: None,
-            baseline: None,
-            target_read_error: None,
         })
     }
 
@@ -386,7 +476,10 @@ impl<T: Transport> FlashWriter<T> {
         };
         check_device(&self.backup.info().device, &source)?;
         let image = exact_image(slot, source.image(slot))?;
-        let target_read_error = self.live.read_slot(slot).err();
+        let target_read_error = match self.live.read_slot(slot) {
+            Err(error) if unattributable(&error) => return Err(error),
+            result => result.err(),
+        };
         Ok(PreparedFlash {
             writer: self,
             slot,
@@ -467,9 +560,11 @@ fn identify<T: Transport>(live: &mut LiveKeyboard<T>) -> Result<DeviceInfo> {
 fn check_device(device: &DeviceInfo, source: &Backup) -> Result<()> {
     let recorded = &source.info().device;
     if recorded.unit_id.is_none() || device.unit_id != recorded.unit_id {
-        return Err(Error::Preflight(
-            "backup unit identifier is missing or does not match this keyboard".into(),
-        ));
+        let recorded = recorded.unit_id.as_deref().unwrap_or("(unavailable)");
+        let current = device.unit_id.as_deref().unwrap_or("(unavailable)");
+        return Err(Error::Preflight(format!(
+            "backup unit identifier is missing or does not match this keyboard. Recorded unit {recorded}. Current unit {current}."
+        )));
     }
     if device.firmware != recorded.firmware
         || device.layout != recorded.layout
@@ -509,16 +604,11 @@ fn parse_slot(slot: Slot, image: &[u8]) -> Result<Profile> {
 }
 
 impl<T: Transport> PreparedFlash<'_, T> {
-    pub fn erase_report(&self) -> Output {
-        flash_write::erase(self.slot)
-    }
-
-    pub fn chunk_reports(&self) -> impl Iterator<Item = (u32, Feature)> + '_ {
-        chunks(&self.image, self.slot)
-    }
-
-    pub fn validate_report(&self) -> Output {
-        flash_write::validate_profile(self.slot)
+    pub fn reports(&self) -> FlashReports<'_> {
+        FlashReports {
+            slot: self.slot,
+            image: &self.image,
+        }
     }
 
     pub fn target_read_error(&self) -> Option<&Error> {
@@ -596,13 +686,16 @@ impl<T: Transport> PreparedFlash<'_, T> {
                             return Err(Fail::Peers(format!("before erase: {}", peers.join("; "))));
                         }
                     }
-                    if recovery
-                        && attempt == 1
-                        && kb
-                            .read_slot(self.slot)
-                            .is_ok_and(|current| current == self.image)
-                    {
-                        return Err(Fail::BeforeErase(Error::RestoreUnneeded { index }));
+                    if recovery && attempt == 1 {
+                        match kb.read_slot(self.slot) {
+                            Ok(current) if current == self.image => {
+                                return Err(Fail::BeforeErase(Error::RestoreUnneeded { index }));
+                            }
+                            Err(error) if unattributable(&error) => {
+                                return Err(Fail::BeforeErase(error));
+                            }
+                            _ => {}
+                        }
                     }
                     if let Err(error) = kb.require_flash_quiet(quiet) {
                         return Err(Fail::BeforeErase(error));
@@ -690,7 +783,7 @@ fn check_slots<T: Transport>(
         let index = slot.index();
         if slot == target {
             if let Some(image) = target_image {
-                checks.target = check_slot(kb, slot, image, Error::ReadBack { index }).err();
+                checks.target = check_slot(kb, slot, image, Error::ReadBack { index }, true).err();
                 if checks.target.as_ref().is_some_and(transport_lost) {
                     checks.terminal_target = true;
                     break;
@@ -701,6 +794,7 @@ fn check_slots<T: Transport>(
             slot,
             &expected[index as usize],
             Error::OtherSlotChanged { index },
+            target_image.is_some(),
         ) {
             checks
                 .peers
@@ -718,8 +812,14 @@ fn check_slot<T: Transport>(
     slot: Slot,
     expected: &[u8],
     mismatch: Error,
+    flash_verification: bool,
 ) -> Result<()> {
-    if kb.read_slot(slot)? == expected {
+    let actual = if flash_verification {
+        kb.verify_flash_slot(slot)?
+    } else {
+        kb.read_slot(slot)?
+    };
+    if actual == expected {
         Ok(())
     } else {
         Err(mismatch)
@@ -736,18 +836,27 @@ fn known_unsent(error: &Error) -> bool {
     )
 }
 
-fn transport_lost(error: &Error) -> bool {
+fn unattributable(error: &Error) -> bool {
     matches!(
         error,
-        Error::Hid(_)
-            | Error::HidDeadline { .. }
-            | Error::HidSessionClosed
-            | Error::HidSharingViolation
-            | Error::Timeout { .. }
+        Error::Reply(ReplyError::WrongCommand { .. } | ReplyError::WrongSubcommand { .. })
             | Error::FlashInput { .. }
-            | Error::FlashInputCheck { .. }
+            | Error::UnexpectedFlashPacket(_)
             | Error::ReportSize { .. }
     )
+}
+
+fn transport_lost(error: &Error) -> bool {
+    unattributable(error)
+        || matches!(
+            error,
+            Error::Hid(_)
+                | Error::HidDeadline { .. }
+                | Error::HidSessionClosed
+                | Error::HidSharingViolation
+                | Error::Timeout { .. }
+                | Error::FlashInputCheck { .. }
+        )
 }
 
 fn terminal_follow_up(error: &Error) -> bool {
@@ -819,7 +928,7 @@ fn write_image<T: Transport>(
         ))
     })?;
 
-    let first = match check_slot(kb, slot, image, Error::ReadBack { index }) {
+    let first = match check_slot(kb, slot, image, Error::ReadBack { index }, true) {
         Err(error) if transport_lost(&error) => {
             return Err(Fail::Stop(interrupted(
                 FlashStep::ReadBack,
@@ -846,6 +955,14 @@ fn write_image<T: Transport>(
             second.expect("terminal target check has an error"),
         ));
     }
+    kb.require_verification_quiet(Duration::from_millis(50))
+        .map_err(|error| {
+            Fail::Stop(interrupted(
+                FlashStep::VerificationQuiet,
+                Some(validation),
+                error,
+            ))
+        })?;
     if let Some(error) = first.or(second) {
         return Err(Fail::Retry(error));
     }

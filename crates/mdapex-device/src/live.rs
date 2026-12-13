@@ -130,6 +130,10 @@ impl<T: Transport> LiveKeyboard<T> {
         &self.firmware
     }
 
+    pub(crate) fn unit_id(&self) -> Option<&str> {
+        self.kb.unit_id()
+    }
+
     /// Read the raw image of one onboard slot.
     pub fn read_slot(&mut self, slot: Slot) -> Result<Vec<u8>> {
         self.kb.read_slot(slot)

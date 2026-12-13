@@ -26,7 +26,7 @@ use mdapex_proto::profile::Profile;
 use crate::guard::{self, ProcessProbe};
 use crate::transport::{
     ExchangeOptions, ExchangeStats, RawIo, ReplyPolicy, Transport, exchange_raw, exchange_raw_with,
-    input_payload, reject_pending_flash_input, require_quiet_raw,
+    input_payload, reject_pending_flash_input, require_quiet_raw, require_verification_quiet_raw,
 };
 use crate::write::FlashPermit;
 use crate::{Error, Result};
@@ -63,6 +63,9 @@ pub enum WriteFault {
     DropValidateReply,
     ValidateSendError,
     ReadBackDeadline,
+    WrongReadBackOpcode,
+    InterruptDuringVerification,
+    InterruptAtVerificationEnd,
     /// The `n`th chunk is refused before it is sent (as an allow-list would), after the erase.
     RefuseChunk(usize),
     RefuseChunkAndChangePeer {
@@ -84,12 +87,14 @@ pub enum ReadFault {
     Get,
     Status(u8),
     Deadline,
+    WrongOpcode(u8),
 }
 
 pub struct MockTransport {
     slots: [Vec<u8>; 5],
     pub firmware: String,
     pub unit_id: String,
+    pub require_identity_baseline: bool,
     pub flash_closed: bool,
     pub layout: u8,
     pub region: u8,
@@ -174,6 +179,9 @@ impl MockTransport {
                 if self.fault == WriteFault::ReadBackDeadline {
                     self.read_faults[slot.index() as usize] = Some(ReadFault::Deadline);
                 }
+                if self.fault == WriteFault::WrongReadBackOpcode {
+                    self.read_faults[slot.index() as usize] = Some(ReadFault::WrongOpcode(0x90));
+                }
                 let blind = matches!(self.fault, WriteFault::CorruptChunkUnnoticed(_));
                 if let WriteFault::ChangeOtherSlot(other) = self.fault {
                     self.slots[other.index() as usize][0] ^= 1;
@@ -211,6 +219,7 @@ impl MockTransport {
             slots,
             firmware: "1.19.7".into(),
             unit_id: "serial:mock-unit".into(),
+            require_identity_baseline: false,
             flash_closed: false,
             layout: 1,
             region: 1,
@@ -417,6 +426,17 @@ impl crate::transport::sealed::Sealed for MockTransport {
         self.flash_closed = true;
     }
 
+    fn requires_identity_baseline(&self) -> bool {
+        self.require_identity_baseline
+    }
+
+    fn require_verification_quiet(&mut self, duration: Duration) -> Result<()> {
+        if !duration.is_zero() && self.fault == WriteFault::InterruptAtVerificationEnd {
+            self.input.push_back(reply(&[0xB1, 0, 0xAB, 0xCD]));
+        }
+        require_verification_quiet_raw(&mut Io(self, None), Duration::ZERO)
+    }
+
     fn require_flash_quiet(&mut self, duration: Duration) -> Result<()> {
         self.quiet_periods.push(duration);
         self.input.extend(self.input_during_quiet.take());
@@ -544,15 +564,23 @@ impl Transport for MockTransport {
         r[1] = match self.read_faults[slot.index() as usize] {
             Some(ReadFault::Get) => return Err(Error::Hid("mock: slot GET_REPORT failed".into())),
             Some(ReadFault::Status(status)) => status,
+            Some(ReadFault::WrongOpcode(opcode)) => {
+                r[0] = opcode;
+                0
+            }
             Some(ReadFault::Deadline) => {
                 return Err(Error::HidDeadline {
                     operation: "feature GET",
                     completion: "mock cancellation completed".into(),
+                    completed_bytes: None,
                 });
             }
             _ => self.status(),
         };
         r[2..2 + CHUNK_LEN].copy_from_slice(&self.slot(slot)[offset..offset + CHUNK_LEN]);
+        if self.fault == WriteFault::InterruptDuringVerification {
+            self.input.push_back(reply(&[0x90, 0, 0xAB, 0xCD]));
+        }
         Ok(r)
     }
 

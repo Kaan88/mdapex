@@ -39,6 +39,7 @@ pub enum Error {
     HidDeadline {
         operation: &'static str,
         completion: String,
+        completed_bytes: Option<usize>,
     },
     /// The target and all four peers already match the recovery source.
     RestoreUnneeded { index: u8 },
@@ -65,6 +66,8 @@ pub enum Error {
     },
     /// A pre-send input check failed before any report was submitted.
     FlashInputCheck { command: u8, cause: Box<Error> },
+    /// Raw interrupt input that cannot be attributed to a flash operation.
+    UnexpectedFlashPacket(Vec<u8>),
     /// A report of an unexpected size came back.
     ReportSize { expected: usize, got: usize },
     /// The keyboard answered, but not as expected.
@@ -143,7 +146,7 @@ impl fmt::Display for Error {
             Error::HidSharingViolation => f.write_str(
                 "another program has the keyboard's configuration interface open. Close GG, Engine, other mdapex sessions and listen",
             ),
-            Error::HidDeadline { operation, completion } => {
+            Error::HidDeadline { operation, completion, .. } => {
                 write!(f, "{operation} exceeded its deadline ({completion})")
             }
             Error::RestoreUnneeded { index } => {
@@ -195,6 +198,9 @@ impl fmt::Display for Error {
             }
             Error::FlashInputCheck { command, cause } => {
                 write!(f, "input check before flash report {command:02X} failed ({cause})")
+            }
+            Error::UnexpectedFlashPacket(bytes) => {
+                write!(f, "unexpected flash interrupt input [{bytes:02X?}]")
             }
             Error::Reply(e) => write!(f, "{e}"),
             Error::SteelSeriesRunning(p) => write!(

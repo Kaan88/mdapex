@@ -99,7 +99,8 @@ fn dry_run_backs_up_all_five_slots_and_sends_only_reads() {
     for slot in Slot::ALL {
         assert_eq!(disk.image(slot), w.mock_mut().slot(slot));
     }
-    let plan = w.prepare_identity_preview(TARGET).unwrap();
+    let preview = w.prepare_identity_preview(TARGET).unwrap();
+    let plan = preview.reports();
     assert_eq!(plan.chunk_reports().count(), CHUNKS);
     assert_eq!(&plan.erase_report()[..3], &[0x02, 0x01, 0x83]);
     assert_eq!(&plan.validate_report()[..2], &[0xB1, 0x03]);
@@ -534,6 +535,7 @@ fn dedicated_restore_accepts_target_set_get_and_status_errors() {
             ReadFault::Get => assert!(observed.to_string().contains("GET_REPORT")),
             ReadFault::Status(_) => assert!(matches!(observed, Error::Reply(_))),
             ReadFault::Deadline => assert!(matches!(observed, Error::HidDeadline { .. })),
+            ReadFault::WrongOpcode(_) => unreachable!("an unattributable reply refuses recovery"),
         }
         assert_eq!(plan.execute().unwrap().validation, (1, 1));
         assert_eq!(w.mock_mut().quiet_periods, [Duration::from_secs(2)]);
@@ -574,7 +576,7 @@ fn dedicated_restore_refuses_a_changed_or_unreadable_peer() {
 #[test]
 fn identity_requires_every_fresh_image_to_match_baseline() {
     let baseline = TempDir::new();
-    let mut preview = writer(MockTransport::valid_profiles(), &baseline);
+    let preview = writer(MockTransport::valid_profiles(), &baseline);
     assert!(preview.prepare_identity_preview(TARGET).is_ok());
     for changed in Slot::ALL {
         let dir = TempDir::new();
@@ -743,7 +745,7 @@ fn input_queued_after_erase_closes_the_handle_before_the_first_chunk() {
 #[test]
 fn identity_refuses_a_preview_for_another_slot_or_folder() {
     let baseline = TempDir::new();
-    let mut preview = writer(MockTransport::valid_profiles(), &baseline);
+    let preview = writer(MockTransport::valid_profiles(), &baseline);
     assert!(preview.prepare_identity_preview(OTHER).is_ok());
     let fresh = TempDir::new();
     let mut w = writer(MockTransport::valid_profiles(), &fresh);
@@ -776,7 +778,7 @@ fn identical_images_from_a_different_keyboard_do_not_authorize_identity_or_resto
         let baseline = TempDir::new();
         let mut t = MockTransport::valid_profiles();
         t.unit_id = old_id.into();
-        let mut preview = writer(t, &baseline);
+        let preview = writer(t, &baseline);
         preview.prepare_identity_preview(TARGET).unwrap();
         assert_eq!(
             Backup::load(&baseline.0)
@@ -824,4 +826,73 @@ fn recovery_pins_one_source_and_skips_erase_if_all_slots_already_match() {
         .unwrap_err();
     assert!(matches!(e, Error::RestoreUnneeded { index: 3 }));
     assert!(mutations(recovery.mock_mut()).is_empty());
+}
+
+#[test]
+fn wrong_feature_reply_opcode_after_b1_is_terminal() {
+    let dir = TempDir::new();
+    let mut mock = MockTransport::valid_profiles();
+    mock.write_faults.push_back(WriteFault::WrongReadBackOpcode);
+    let mut writer = writer(mock, &dir);
+    let error = writer
+        .prepare_identity(TARGET)
+        .unwrap()
+        .execute()
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::WriteFailedUnrestored { cause, .. }
+        if cause.contains("target read-back") && cause.contains("reply to command 90, expected 83")),
+        "{error}"
+    );
+    let mock = writer.mock_mut();
+    assert!(mock.flash_closed);
+    assert_eq!(mock.erases(), 1);
+}
+
+#[test]
+fn unexpected_interrupt_during_and_at_the_end_of_verification_is_terminal() {
+    for (fault, phase, hex) in [
+        (
+            WriteFault::InterruptDuringVerification,
+            "target read-back",
+            "[90, 00, AB, CD",
+        ),
+        (
+            WriteFault::InterruptAtVerificationEnd,
+            "final verification input check",
+            "[B1, 00, AB, CD",
+        ),
+    ] {
+        let dir = TempDir::new();
+        let mut mock = MockTransport::valid_profiles();
+        mock.write_faults.push_back(fault);
+        let mut writer = writer(mock, &dir);
+        let error = writer
+            .prepare_identity(TARGET)
+            .unwrap()
+            .execute()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::WriteFailedUnrestored { cause, .. }
+            if cause.contains(phase) && cause.contains(hex)),
+            "{error}"
+        );
+        let mock = writer.mock_mut();
+        assert!(mock.flash_closed);
+        assert_eq!(mock.erases(), 1);
+    }
+}
+
+#[test]
+fn the_hardware_edit_policy_refuses_an_unchanged_profile_without_baseline() {
+    let dir = TempDir::new();
+    let mut mock = MockTransport::valid_profiles();
+    mock.require_identity_baseline = true;
+    let mut writer = writer(mock, &dir);
+    let image = Profile::parse(writer.backup().image(TARGET)).unwrap();
+    assert!(
+        matches!(writer.write_slot(TARGET, &image, &[]), Err(Error::Preflight(e))
+        if e.contains("identity baseline"))
+    );
+    assert!(mutations(writer.mock_mut()).is_empty());
 }
