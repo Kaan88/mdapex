@@ -70,6 +70,8 @@ pub enum Error {
     UnexpectedFlashPacket(Vec<u8>),
     /// A report of an unexpected size came back.
     ReportSize { expected: usize, got: usize },
+    /// A feature GET reply had an ID other than 00 and cannot be attributed to the request.
+    UnexpectedFeatureReportId { got: u8 },
     /// The keyboard answered, but not as expected.
     Reply(ReplyError),
     /// Write gate: SteelSeries software is running (these processes).
@@ -183,6 +185,9 @@ impl fmt::Display for Error {
             }
             Error::ReportSize { expected, got } => {
                 write!(f, "report of {got} bytes, expected {expected}")
+            }
+            Error::UnexpectedFeatureReportId { got } => {
+                write!(f, "feature GET returned report ID 0x{got:02X}, expected 0x00")
             }
             Error::FlashInput {
                 command, received, ..

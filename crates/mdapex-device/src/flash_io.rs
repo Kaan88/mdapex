@@ -121,10 +121,7 @@ impl<D: BoundedReports> FlashSink<D> {
             FEATURE_LEN,
         )?;
         if report[0] != 0 {
-            return Err(Error::Hid(format!(
-                "feature GET returned report ID 0x{:02X}, expected 0x00",
-                report[0]
-            )));
+            return Err(Error::UnexpectedFeatureReportId { got: report[0] });
         }
         Ok(report.len())
     }

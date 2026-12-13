@@ -628,7 +628,9 @@ fn dedicated_restore_accepts_target_set_get_and_status_errors() {
             ReadFault::Get => assert!(observed.to_string().contains("GET_REPORT")),
             ReadFault::Status(_) => assert!(matches!(observed, Error::Reply(_))),
             ReadFault::Deadline => assert!(matches!(observed, Error::HidDeadline { .. })),
-            ReadFault::WrongOpcode(_) => unreachable!("an unattributable reply refuses recovery"),
+            ReadFault::WrongOpcode(_) | ReadFault::WrongReportId { .. } => {
+                unreachable!("an unattributable reply refuses recovery")
+            }
         }
         assert_eq!(plan.execute().unwrap().validation, (1, 1));
         assert_eq!(w.mock_mut().quiet_periods, [Duration::from_secs(2)]);
@@ -636,6 +638,83 @@ fn dedicated_restore_accepts_target_set_get_and_status_errors() {
             assert_eq!(w.mock_mut().slot(slot), source.image(slot));
         }
     }
+}
+
+#[test]
+fn restore_preparation_rejects_an_unexpected_feature_report_id() {
+    let baseline = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &baseline);
+    let mut t = MockTransport::valid_profiles();
+    t.set_slot(TARGET, vec![0xFF; IMAGE_LEN]);
+    t.read_faults[TARGET.index() as usize] = Some(ReadFault::WrongReportId {
+        got: 0x2A,
+        after_chunks: 0,
+    });
+    let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), probe).unwrap();
+    let mut w = FlashWriter::begin_recovery(live, TARGET, &baseline.0).unwrap();
+    assert!(matches!(
+        w.prepare_restore(TARGET, &baseline.0),
+        Err(Error::UnexpectedFeatureReportId { got: 0x2A })
+    ));
+    assert!(mutations(w.mock_mut()).is_empty());
+}
+
+#[test]
+fn restore_final_target_recheck_rejects_an_unexpected_feature_report_id() {
+    let baseline = TempDir::new();
+    let _ = writer(MockTransport::valid_profiles(), &baseline);
+    let mut t = MockTransport::valid_profiles();
+    t.set_slot(TARGET, vec![0xFF; IMAGE_LEN]);
+    t.read_faults[TARGET.index() as usize] = Some(ReadFault::WrongReportId {
+        got: 0x2A,
+        after_chunks: CHUNKS,
+    });
+    let live = LiveKeyboard::with_mock(Keyboard::new(t, Pacing::NONE), probe).unwrap();
+    let mut w = FlashWriter::begin_recovery(live, TARGET, &baseline.0).unwrap();
+    let plan = w.prepare_restore(TARGET, &baseline.0).unwrap();
+    assert!(plan.target_read_error().is_none());
+    assert!(matches!(
+        plan.execute(),
+        Err(Error::UnexpectedFeatureReportId { got: 0x2A })
+    ));
+    let t = w.mock_mut();
+    assert!(mutations(t).is_empty());
+    assert!(t.quiet_periods.is_empty());
+    let sent = t.sent();
+    let (earlier, last_read) = sent.split_last_chunk::<2>().unwrap();
+    assert_reads(
+        &earlier[3..],
+        &[TARGET, Slot::Slot0, Slot::Slot1, Slot::Slot2, Slot::Slot4],
+    );
+    assert_eq!(
+        last_read,
+        &[
+            Sent::SetFeature(Box::new(flash_read(TARGET, 0))),
+            Sent::GetFeature,
+        ],
+    );
+}
+
+#[test]
+fn identity_target_recheck_rejects_an_unexpected_feature_report_id_before_erase() {
+    let baseline = TempDir::new();
+    writer(MockTransport::valid_profiles(), &baseline)
+        .prepare_identity_preview(TARGET)
+        .unwrap();
+    let fresh = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &fresh);
+    w.mock_mut().read_faults[TARGET.index() as usize] = Some(ReadFault::WrongReportId {
+        got: 0x2A,
+        after_chunks: CHUNKS,
+    });
+    let plan = w
+        .prepare_identity_from_baseline(TARGET, &baseline.0)
+        .unwrap();
+    assert!(matches!(
+        plan.execute(),
+        Err(Error::UnexpectedFeatureReportId { got: 0x2A })
+    ));
+    assert!(mutations(w.mock_mut()).is_empty());
 }
 
 #[test]

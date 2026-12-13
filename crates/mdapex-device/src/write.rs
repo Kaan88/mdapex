@@ -452,8 +452,9 @@ impl<T: Transport> FlashWriter<T> {
         })
     }
 
-    /// Plan recovery of just the selected slot. A target read failure is diagnostic. The
-    /// source manifest, device identity and all four peers must verify before erasing.
+    /// Plan recovery of just the selected slot. Target read failures can be diagnostic.
+    /// An unattributable reply refuses recovery. The source manifest, device identity
+    /// and all four peers must verify before erasing.
     pub fn prepare_restore(&mut self, slot: Slot, from: &Path) -> Result<PreparedFlash<'_, T>> {
         self.live.gate()?;
         let source = match self.recovery_slot {
@@ -853,6 +854,7 @@ fn unattributable(error: &Error) -> bool {
             | Error::FlashInput { .. }
             | Error::UnexpectedFlashPacket(_)
             | Error::ReportSize { .. }
+            | Error::UnexpectedFeatureReportId { .. }
     )
 }
 

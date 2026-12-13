@@ -864,10 +864,14 @@ mod tests {
     fn win32_seam_rejects_a_numbered_feature_reply_even_with_a_full_count() {
         let mut api = FakeIo::new(ExpectedReport::Get, Completion::Pending(644));
         api.get_report_id = 1;
-        assert!(matches!(
-            FlashSink::new(&api).get_feature(&mut [0; FEATURE_LEN + 1]),
-            Err(Error::Hid(message)) if message.contains("report ID 0x01, expected 0x00")
-        ));
+        let err = FlashSink::new(&api)
+            .get_feature(&mut [0; FEATURE_LEN + 1])
+            .unwrap_err();
+        assert!(matches!(err, Error::UnexpectedFeatureReportId { got: 1 }));
+        assert_eq!(
+            err.to_string(),
+            "feature GET returned report ID 0x01, expected 0x00"
+        );
     }
 
     #[test]

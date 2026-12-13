@@ -88,6 +88,7 @@ pub enum ReadFault {
     Status(u8),
     Deadline,
     WrongOpcode(u8),
+    WrongReportId { got: u8, after_chunks: usize },
 }
 
 /// Fail the selected verification input poll, counted from one.
@@ -588,12 +589,26 @@ impl Transport for MockTransport {
         };
         let mut r = [0u8; FEATURE_LEN];
         r[0] = 0x83;
-        r[1] = match self.read_faults[slot.index() as usize] {
+        let fault = &mut self.read_faults[slot.index() as usize];
+        r[1] = match *fault {
             Some(ReadFault::Get) => return Err(Error::Hid("mock: slot GET_REPORT failed".into())),
             Some(ReadFault::Status(status)) => status,
             Some(ReadFault::WrongOpcode(opcode)) => {
                 r[0] = opcode;
                 0
+            }
+            Some(ReadFault::WrongReportId {
+                got,
+                after_chunks: 0,
+            }) => {
+                return Err(Error::UnexpectedFeatureReportId { got });
+            }
+            Some(ReadFault::WrongReportId { got, after_chunks }) => {
+                *fault = Some(ReadFault::WrongReportId {
+                    got,
+                    after_chunks: after_chunks - 1,
+                });
+                self.status()
             }
             Some(ReadFault::Deadline) => {
                 return Err(Error::HidDeadline {
