@@ -26,7 +26,7 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
   - Input (the reply): `read_timeout` returns **64** bytes with the **command echo at `buf[0]`**; the backend strips the report ID 0 that Windows puts in front.
   - Feature GET: `get_feature_report` with `buf[0] = 0` returns **645**; `buf[0]` stays 0 and the payload is `buf[1..645]`.
   - Reads (`90`, `F2`, `F5`, 125 × `83`) worked with GG, Engine and Prism running: no stale or stray input reports were seen. GG only talks to the keyboard at start-up and when saving.
-- **Exclusive flash host path (hardware checkpoint in progress):**
+- **Exclusive flash host path (verified on firmware 1.19.7 on 2026-12-13):**
   - Opens interface 1 with zero sharing and requires HID caps of 65 input, 65 output and
     645 feature bytes, including report ID `00`. Output and input use overlapped Windows
     `WriteFile` and `ReadFile` and require a 65-byte completion, including the report ID.
@@ -36,10 +36,11 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
   - On 2026-12-13 the exclusive dry run observed `IOCTL_HID_SET_FEATURE` complete with 644
     bytes for the first `83` read request. The previous host count check stopped the dry run
     before its first feature GET and before any erase.
-  - GG's capture shows control SET_REPORT (`bRequest = 9`, `wValue = 0x0200`) with 64
-    output payload bytes. Feature reports carry 644 payload bytes on USB. The captures and
-    [existing review](REVIEW.md) indicate control output on interface 1 and replies on
-    interrupt IN `0x82`. Confirm those transfers on the candidate build before erase.
+  - The `info` checkpoint confirmed GG's framing on interface 1: 64-byte control
+    SET_REPORT outputs (`bRequest = 9`, `wValue = 0x0200`, `wIndex = 1`) and 64-byte
+    replies on interrupt IN `0x82`. The exclusive dry run confirmed 125 feature SET/GET
+    pairs with 644-byte replies starting `83 00`. The `info` and identity write captures
+    showed no interrupt OUT.
   - The named lock excludes all mdapex configuration sessions, including readers. Every
     mutating send also checks SteelSeries with a 500 ms result deadline. Close all other HID
     clients before the hardware checkpoint.
@@ -49,11 +50,11 @@ Status: ✅ = confirmed in a capture or on hardware, 📄 = from the descriptor 
 ## Commands
 | Cmd | Type | Payload | Meaning | |
 |---|---|---|---|---|
-| `02 01 <file>` | output → interrupt IN | reply `02 00` + zeros in 130–132 ms | erase profile file `0x80+idx` in filesystem `01` | ✅ captured, including reply |
-| `03 01 <file> F4 01 <off:u32 LE> <data>` | feature SET | 500 image bytes, then zero padding to 644 bytes. No reply. | write a profile-file chunk in filesystem `01` | ✅ |
+| `02 01 <file>` | output → interrupt IN | reply `02 00` + zeros in 130–132 ms | erase profile file `0x80+idx` in filesystem `01` | ✅ GG capture and M4 hardware test |
+| `03 01 <file> F4 01 <off:u32 LE> <data>` | feature SET | 500 image bytes, then zero padding to 644 bytes. No reply. | write a profile-file chunk in filesystem `01` | ✅ GG capture and M4 hardware test |
 | `83 01 <file> <size:u16> <off:u32>` | feature SET, then feature GET | reply (644-byte feature report) `83 <status=00> <size bytes>` | read flash file chunk. GG reads all 5 slots at start-up, 25 × 500 bytes each, SET and GET ~15 ms apart; `mdapex dump` does the same and gets back exactly GG's bytes | ✅ capture + hardware |
 | `F5 00` | output→input | reply `F5 00 <region>` | read region id (= 1 on this unit) | ✅ |
-| `B1 <idx>` | output → interrupt IN | reply `B1 00 01 01` + zeros for the captured slot-1 save | validate profile by slot index `00..04` | ✅ |
+| `B1 <idx>` | output → interrupt IN | `B1 00 01 01` observed for slot 1. Bytes 2 and 3 are recorded without interpretation. | validate profile by slot index `00..04` | ✅ GG capture and M4 hardware test |
 | `B2 <idx>` | output | reply `B2 00 <idx?>` (`B2 01` → `B2 00 01`, ~19 ms) | **load / activate** onboard profile `idx` (0–4); loading the active slot drops live changes | ✅ |
 | `34 <volatile>` | output | 0 or 1; reply `34 00` (~2 ms) | set profile volatile flag (0 after saving to a slot). `34 01` only in the descriptor (`post_deploy_onboard` for a non-slot deploy), never captured | ✅ `34 00` |
 | `90 00` | output→input | | firmware version (reply: `90 00 "1.19.7"`) | ✅ |
@@ -100,6 +101,16 @@ a current active-slot assertion for the written slot.
 
 Reply framing: every reply seen is `<command> <status> <payload>` (`B1 00 01 01`, `B2 00 01`,
 `F5 00 01`, `1F 00 82`). What the payload byte means differs per command; do not assume.
+
+## Identity rewrite on hardware (M4, 2026-12-13) ✅
+
+On firmware `1.19.7`, mdapex `0b91db6` rewrote active slot 1 on its first attempt. After
+1.09 s of configuration-interface quiet, `02 01 81` returned `02 00` in 131.8 ms (GG about
+131 ms). All 25 `03` chunks arrived in offset order, 24.5–31.5 ms apart, with no replies.
+`B1 01` returned `B1 00 01 01` in 26.6 ms, with the same bytes 2 and 3 as GG. The CLI
+sent neither `B2` nor `34`. The 12500-byte target matched on read-back, all five slots
+verified on the subsequent sweep, and the post-replug dump matched the baseline byte for
+byte. See the [hardware result](docs/m4-test-plan.md#result-2026-12-13).
 
 ## Events (usage page 0xFFC1, interface 4) ✅
 64-byte input reports, which arrive without any enabling command. Every open handle gets a copy,
@@ -193,11 +204,9 @@ byte-identical to the slots before the test:
   the active one, and the second-actuation layer (`38 61 … 02`).
 
 ## Still to verify on hardware
-- Run the M4 writer on firmware 1.19.7 after independent code review. GG's captured save was to
-  active slot 1. Flash writes to other slots and recovery of an interrupted slot have yet to be
-  observed with mdapex.
+- mdapex flash writes to slots other than the tested active slot 1 and recovery of an
+  interrupted slot remain unverified on hardware.
 - Real slots padded with `FF` after the profile (bytes 12324..12500): the flash writer refuses
   any other padding. The golden test `all_slots_parse_and_reimage_identically` checks it.
 - Profile names of 24 characters (no NUL left): the setters cap names at 23 until seen.
-- `B1` reply bytes 2..3 (`01 01` seen) are not interpreted.
 - Maximum key count accepted by `40`. M3b verified a single key.

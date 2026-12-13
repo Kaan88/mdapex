@@ -5,18 +5,19 @@ A small, open replacement for SteelSeries GG for the **Apex Pro TKL (2022)** key
 configure the keyboard: key remaps, per-key actuation, rapid trigger, rapid tap, onboard profiles,
 per-key RGB and the OLED.
 
-**M3b passed on hardware on 2026-12-13 (firmware 1.19.7).** The CLI supports read-only `info`,
-`dump`, `show`, and `verify-backup`. Hardware tests have confirmed RAM-only actuation, OLED
-direct write and restore, and single-key RGB under `mdapex live --write`. All five onboard slots
-were byte-identical after the OLED phase and after replug. **M4 awaits hardware verification.**
-It adds an identity rewrite and explicit restore for one onboard slot.
+**M3b and M4 passed on hardware on 2026-12-13 (firmware 1.19.7).** The CLI supports read-only
+`info`, `dump`, `show`, and `verify-backup`. Hardware tests confirmed RAM-only actuation, OLED
+direct write and restore, and single-key RGB under `mdapex live --write`. The M4 identity
+rewrite of active slot 1 verified on its first attempt. All five onboard slots matched the
+baseline byte for byte after the OLED phase, after the write and after replug. The CLI also
+provides an explicit restore command for one onboard slot.
 It talks to the keyboard on Windows only; on Linux the workspace builds and its tests run against the mock transport.
 
 - [PROTOCOL.md](PROTOCOL.md): the USB protocol (what's confirmed by capture and what isn't yet)
 - [DESIGN.md](DESIGN.md): crate layout, safety design, milestones
 - [REVIEW.md](REVIEW.md): an independent review of the protocol notes
 - [M3b hardware test plan](docs/m3b-test-plan.md)
-- [M4 hardware test plan](docs/m4-test-plan.md)
+- [M4 hardware test plan and result](docs/m4-test-plan.md#result-2026-12-13)
 
 ## Volatile CLI commands
 
@@ -66,8 +67,8 @@ What is left needs the keyboard, Windows or private dumps. To pick up:
    version have no CRC manifest and will not load; make a fresh one.
 4. `cargo run -p mdapex-gui` and check the read-only window: Read keyboard, a pulled cable is
    reported, no console window flashes.
-5. The next hardware milestone is M4. After independent review, run the M4 test plan on the slot
-   you can most readily recover.
+5. M5 covers persistent edits through the same flash gate, one feature at a time. See the
+   [milestones](DESIGN.md#8-milestones).
 6. Open guesses to confirm by capture are listed in PROTOCOL.md "Still to verify on hardware".
 
 ## Safety

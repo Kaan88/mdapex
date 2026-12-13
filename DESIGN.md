@@ -1,8 +1,8 @@
 # Design: a Rust replacement for SteelSeries GG (Apex Pro TKL 2022, 1038:1628, Windows 11)
 
 Status (2026-12-13): M0 through M4 and the read-only start of M7 are built. M3b passed on
-hardware. M4 awaits hardware verification. See sections 4 and 8 and README
-"Next on the PC". Read `REVIEW.md` first. This design assumes its
+hardware, and M4 passed its slot-1 identity rewrite on firmware 1.19.7. See sections 4 and 8
+and README "Next on the PC". Read `REVIEW.md` first. This design assumes its
 corrections (100 mapping entries, request/reply on every output report, `90` = firmware version,
 the file-id danger).
 
@@ -12,8 +12,8 @@ The user stops running GG. One keyboard, one OS.
 
 | Feature | Mechanism | Confidence today |
 |---|---|---|
-| Profile read / backup (5 slots) | `83` flash-file read | 📄 request known, reply framing unverified |
-| Profile write | `02` erase, 25 x `03`, `B1` | ✅ captured (slot 1) |
+| Profile read / backup (5 slots) | `83` flash-file read | ✅ five-slot read and reply framing verified on hardware |
+| Profile write | `02` erase, 25 x `03`, `B1` | ✅ captured in GG and verified in mdapex for an identity rewrite of slot 1 |
 | Profile switch | `B2 <idx>` | ✅ slot 1; others 📄 |
 | Key remap, normal + meta layer | fields in the profile blob | ✅ normal layer; meta 📄 |
 | Per-key actuation | blob fields + live `38 61` layer 0 | ✅ |
@@ -373,7 +373,7 @@ passes; nothing in a later step is attempted before.
 | **M2** | Read all five slots with `83`; `apexctl backup` | 125 feature set/get pairs, read-only | Every slot passes CRC and schema checks; slot 1 equals C1's blob (and `batch2 save1` if untouched since); two consecutive backups are identical |
 | **M3** | Volatile, no flash: `B2 <active>` (reload), `34`, live actuation `38 61` layer 0 | commands GG was captured sending | Key A actuates at the new depth; `B2` restores it; a re-read of all slots is unchanged |
 | **M3b** | Volatile OLED `1F 81` / `1F 82` and RGB `40` / `41` | intended RAM only (all five slots shown unchanged), under `live --write` | Correct OLED orientation, profile image restored, one key lit and cleared, and all five slots byte-identical to the backup after OLED and after replug. *Done 2026-12-13 on firmware 1.19.7. See the [hardware result](docs/m3b-test-plan.md#result-2026-12-13).* |
-| **M4** | First flash write. **Identity rewrite** of one slot through the full gate. Hardware verification pending. | erase + 25 chunks + `B1` | Target read-back matches all 12500 bytes, all five slots match the baseline after replug, and keyboard behavior is unchanged. See the [M4 test plan](docs/m4-test-plan.md). |
+| **M4** | First flash write. **Identity rewrite** of one slot through the full gate. | erase + 25 chunks + `B1` | **Done 2026-12-13** on firmware 1.19.7, active slot 1. The target read-back matched all 12500 bytes and all five slots matched the baseline after replug. See the [hardware result](docs/m4-test-plan.md#result-2026-12-13). |
 | **M5** | Persistent features one at a time through the same gate: remap, actuation, then meta layer, release mode + sensitivity, rapid tap, dual actuation, stored OLED image | slot writes | For each: read-back equals intent; behaviour confirmed on the keyboard; for the 📄 ones, compare against a GG capture of the same change (C2) first |
 | **M6** | Live counterparts for preview (`38 62/65/66/67`, `36`, `35`, `3C`) | 📄 commands, RAM only | Behaviour changes at once, `B2` undoes, slots unchanged. *Status: builders for `38 61` layer 2 and `38 62/65/66/67` exist in `mdapex-proto::pending`, not sendable until verified* |
 | **M7** | `apex-gui` on `mdshared-ui::host`: read-only first (shows what M2 reads), then editing with preview, then save with the diff sheet. *Read-only skeleton exists (`mdapex-gui`), untested on a real window; see section 7* | as the library | Same checks as the CLI; a pulled cable mid-operation is reported, not hung |
@@ -384,9 +384,10 @@ automatic restoration and stopped sessions. The M4 tests also cover failure when
 stays open, a change to another slot, and fallback restoration of a blank slot. An injectable
 sink checks HID report lengths, flash allow-lists and the SteelSeries check at send time.
 
-Choose the slot the operator cares about least. The captures show GG writing active slot 1.
-Whether the device itself has any side effect when writing an inactive slot is an M4 observation
-to record.
+Choose the slot the operator cares about least. GG's captured save and the M4 identity rewrite
+both used active slot 1. On mdapex, erase returned `02 00` after 131.8 ms and validation returned
+`B1 00 01 01` after 26.6 ms. Reply bytes 2 and 3 are recorded without interpretation.
+Inactive-slot behavior remains an open question.
 
 ## 9. Open questions
 
@@ -405,13 +406,11 @@ to record.
    1.19.5).
 
 ### Need a hardware test (after the captures)
-5. `B1` reply bytes 2..3 (`01 01`): provoke nothing; just record them for other slots at M4.
-6. Behaviour of an invalid slot (what `B1` answers, what `B2` does). Do not provoke on purpose;
-   only observe if a write ever fails.
-7. Maximum key count the firmware accepts for `40` (91 keys × 4 + 2 = 366 bytes fits in 644).
+5. Behaviour of an invalid slot. Observe it only if a future operation encounters one.
+6. Maximum key count the firmware accepts for `40` (91 keys × 4 + 2 = 366 bytes fits in 644).
    M3b verified a one-key write held until cleared over more than ten seconds without keep-alive.
-8. Whether the remaining live commands require `34 01` first, and what `34` changes that is observable.
-9. hidapi specifics: where the command echo lands in the read buffer with report ID 0.
+7. Whether the remaining live commands require `34 01` first, and what `34` changes that is observable.
+8. hidapi specifics: where the command echo lands in the read buffer with report ID 0.
 
 ### 9.3 Per-key RGB without GG: a real gap
 The onboard profile struct has **no per-key colour field**. `lighting_profile` holds only the

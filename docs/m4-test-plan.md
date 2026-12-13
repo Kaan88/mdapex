@@ -1,7 +1,8 @@
 # M4 hardware test plan
 
 M4 is the first mdapex flash write. The code has been tested with a mock keyboard and recording
-sinks. Run this procedure on hardware only after an independent review of the branch.
+sinks, and the [hardware run passed on 2026-12-13](#result-2026-12-13). Run this procedure on
+hardware only after an independent review of the branch.
 
 ## Preconditions
 
@@ -185,3 +186,38 @@ foreach ($index in 0..4) {
 Record the result for each of the five slots, the slot chosen, its active state, the `B1`
 bytes and any change in keyboard behavior. M4 passes only if the identity write verifies and
 all five slots match the baseline after replug.
+
+## Result (2026-12-13)
+
+**Passed** on firmware `1.19.7` with one keyboard, GG closed, and all SteelSeries processes
+closed. Slot 1 was the active profile.
+
+### Pre-erase checkpoint
+
+- **Info and baseline.** `90`, `F2` and `F5` used control SET_REPORT (`bRequest = 0x09`,
+  `wValue = 0x0200`, `wIndex = 1`, `wLength = 64`). All replies were 64 bytes on interrupt IN
+  `0x82`. The capture showed no interrupt OUT. The five-slot baseline passed verification.
+- **Exclusive dry run.** Build `315722c` stopped before erase when `IOCTL_HID_SET_FEATURE`
+  returned 644 bytes and the transport expected 0. Build `2b93c71` corrected the completion
+  count. The rerun on `2b93c71` sent 125 feature SET/GET pairs, 25 per file `0x80` through
+  `0x84`. Each SET used `wValue = 0x0300` and `wLength = 644`. Each GET used `bRequest = 0x01`
+  and `wValue = 0x0300` and linked to a 644-byte reply starting `83 00`. Outputs were limited
+  to `90`, `F2` and `F5`. No `02`, `03` or `B1` was sent. The dry-run backup verified and
+  matched the baseline byte for byte. The preview recorded slot 1. Build `0b91db6` added
+  explicit refusal of an unexpected feature report ID before erase.
+- **OLED check on `2b93c71`.** The test pattern displayed correctly. Restore returned
+  `1F 00 82`, and all five slots remained byte-identical to the baseline.
+
+### Identity write and replug
+
+- On build `0b91db6`, the configuration interface was quiet for 1.09 s before the single
+  erase of file `0x81`. `02 01 81` returned `02 00` after 131.8 ms (GG about 131 ms).
+- All 25 `03 01 81 F4 01 <off>` chunks went out in order, 24.5–31.5 ms apart, with no
+  replies. `B1 01` returned `B1 00 01 01` after 26.6 ms. Reply bytes 2 and 3 were `01 01`,
+  matching the GG observation. Their meaning remains uninterpreted.
+- The first attempt succeeded with zero retries and zero restores. The complete 12500-byte
+  target read-back matched, and all five slots verified on the subsequent reread. No `B2`,
+  `34` or interrupt OUT was sent.
+- After unplugging and reconnecting on the same port, `info` succeeded and the Windows
+  instance-path unit ID was unchanged. The keyboard reports `iSerialNumber = 0`. The final
+  dump passed verification and all five slots matched the original baseline byte for byte.
