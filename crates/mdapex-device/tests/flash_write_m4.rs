@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use mdapex_device::backup::Backup;
-use mdapex_device::mock::{ReadFault, Sent, WriteFault};
+use mdapex_device::mock::{ReadFault, Sent, VerificationFault, WriteFault};
 use mdapex_device::write::{ATTEMPTS, FlashStep, RESTORE_ATTEMPTS};
 use mdapex_device::{Error, FlashWriter, Keyboard, LiveKeyboard, MockTransport, Pacing};
 use mdapex_proto::command::{OUTPUT_LEN, flash_read};
@@ -17,6 +17,8 @@ use mdapex_proto::profile::{PROFILE_LEN, Profile};
 
 const TARGET: Slot = Slot::Slot3;
 const OTHER: Slot = Slot::Slot0;
+const SLOT_POLLS: usize = CHUNKS * 2;
+const SNAPSHOT_POLLS: usize = SLOT_POLLS * Slot::ALL.len() + 1;
 
 struct TempDir(PathBuf);
 
@@ -106,7 +108,98 @@ fn dry_run_backs_up_all_five_slots_and_sends_only_reads() {
     assert_eq!(&plan.validate_report()[..2], &[0xB1, 0x03]);
     let t = w.mock_mut();
     assert_reads(&t.sent()[3..], &Slot::ALL);
+    assert_eq!(t.verification_polls.len(), SNAPSHOT_POLLS);
+    let (last, zero_polls) = t.verification_polls.split_last().unwrap();
+    assert!(zero_polls.iter().all(Duration::is_zero));
+    assert_eq!(*last, Duration::from_millis(50));
     assert!(mutations(t).is_empty());
+}
+
+#[test]
+fn dry_run_refuses_to_publish_a_backup_after_an_input_fault() {
+    for poll in [1, 2, SNAPSHOT_POLLS] {
+        let dir = TempDir::new();
+        let mut mock = MockTransport::valid_profiles();
+        let mut packet = [0; OUTPUT_LEN];
+        packet[..4].copy_from_slice(&[0xB1, 0, 0xAB, 0xCD]);
+        mock.verification_fault = Some((poll, VerificationFault::Interrupt(packet)));
+        let live = LiveKeyboard::with_mock(Keyboard::new(mock, Pacing::NONE), probe).unwrap();
+        let result = FlashWriter::begin(live, &dir.0, "test", "mdapex test");
+        assert!(matches!(result, Err(Error::UnexpectedFlashPacket(bytes)) if bytes == packet));
+        assert!(!dir.0.exists());
+    }
+
+    let dir = TempDir::new();
+    let mut mock = MockTransport::valid_profiles();
+    mock.verification_fault = Some((SNAPSHOT_POLLS, VerificationFault::Deadline));
+    let live = LiveKeyboard::with_mock(Keyboard::new(mock, Pacing::NONE), probe).unwrap();
+    assert!(matches!(
+        FlashWriter::begin(live, &dir.0, "test", "mdapex test"),
+        Err(Error::HidDeadline {
+            operation: "input ReadFile",
+            ..
+        })
+    ));
+    assert!(!dir.0.exists());
+}
+
+#[test]
+fn identity_rechecks_stop_before_erase_on_unexpected_interrupt_input() {
+    let baseline = TempDir::new();
+    writer(MockTransport::valid_profiles(), &baseline)
+        .prepare_identity_preview(TARGET)
+        .unwrap();
+    for poll in [
+        SNAPSHOT_POLLS + 2,
+        SNAPSHOT_POLLS + SLOT_POLLS + 2,
+        SNAPSHOT_POLLS + 2 * SLOT_POLLS + 2,
+        SNAPSHOT_POLLS + 6 * SLOT_POLLS + 1,
+    ] {
+        let fresh = TempDir::new();
+        let mut w = writer(MockTransport::valid_profiles(), &fresh);
+        let mut packet = [0; OUTPUT_LEN];
+        packet[..4].copy_from_slice(&[0xB1, 0, 0xAB, 0xCD]);
+        w.mock_mut().verification_fault = Some((poll, VerificationFault::Interrupt(packet)));
+        let error = w
+            .prepare_identity_from_baseline(TARGET, &baseline.0)
+            .and_then(|plan| plan.execute())
+            .unwrap_err();
+        assert!(error.to_string().contains("B1, 00, AB, CD"), "{error}");
+        let mock = w.mock_mut();
+        assert_eq!(mock.verification_polls.len(), poll);
+        assert!(mock.quiet_periods.is_empty());
+        assert!(mutations(mock).is_empty());
+    }
+}
+
+#[test]
+fn identity_final_pre_erase_poll_failure_sends_no_erase() {
+    let baseline = TempDir::new();
+    writer(MockTransport::valid_profiles(), &baseline)
+        .prepare_identity_preview(TARGET)
+        .unwrap();
+    let fresh = TempDir::new();
+    let mut w = writer(MockTransport::valid_profiles(), &fresh);
+    w.mock_mut().verification_fault = Some((
+        SNAPSHOT_POLLS + 6 * SLOT_POLLS + 1,
+        VerificationFault::Deadline,
+    ));
+    assert!(matches!(
+        w.prepare_identity_from_baseline(TARGET, &baseline.0)
+            .unwrap()
+            .execute(),
+        Err(Error::HidDeadline {
+            operation: "input ReadFile",
+            ..
+        })
+    ));
+    let mock = w.mock_mut();
+    assert_eq!(
+        mock.verification_polls.last(),
+        Some(&Duration::from_millis(50))
+    );
+    assert!(mock.quiet_periods.is_empty());
+    assert!(mutations(mock).is_empty());
 }
 
 #[test]

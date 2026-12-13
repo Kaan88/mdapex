@@ -90,6 +90,12 @@ pub enum ReadFault {
     WrongOpcode(u8),
 }
 
+/// Fail the selected verification input poll, counted from one.
+pub enum VerificationFault {
+    Interrupt(Output),
+    Deadline,
+}
+
 pub struct MockTransport {
     slots: [Vec<u8>; 5],
     pub firmware: String,
@@ -126,6 +132,8 @@ pub struct MockTransport {
     pub read_faults: [Option<ReadFault>; 5],
     pub input_during_quiet: Option<Output>,
     pub quiet_periods: Vec<Duration>,
+    pub verification_polls: Vec<Duration>,
+    pub verification_fault: Option<(usize, VerificationFault)>,
     /// The fault of the write in progress.
     fault: WriteFault,
     chunks_seen: usize,
@@ -238,6 +246,8 @@ impl MockTransport {
             read_faults: [None; 5],
             input_during_quiet: None,
             quiet_periods: Vec::new(),
+            verification_polls: Vec::new(),
+            verification_fault: None,
             fault: WriteFault::None,
             chunks_seen: 0,
             input: VecDeque::new(),
@@ -431,6 +441,23 @@ impl crate::transport::sealed::Sealed for MockTransport {
     }
 
     fn require_verification_quiet(&mut self, duration: Duration) -> Result<()> {
+        self.verification_polls.push(duration);
+        if self
+            .verification_fault
+            .as_ref()
+            .is_some_and(|(poll, _)| *poll == self.verification_polls.len())
+        {
+            match self.verification_fault.take().unwrap().1 {
+                VerificationFault::Interrupt(packet) => self.input.push_back(packet),
+                VerificationFault::Deadline => {
+                    return Err(Error::HidDeadline {
+                        operation: "input ReadFile",
+                        completion: "mock: ambiguous input cancellation".into(),
+                        completed_bytes: None,
+                    });
+                }
+            }
+        }
         if !duration.is_zero() && self.fault == WriteFault::InterruptAtVerificationEnd {
             self.input.push_back(reply(&[0xB1, 0, 0xAB, 0xCD]));
         }

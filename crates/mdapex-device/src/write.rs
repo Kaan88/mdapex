@@ -262,10 +262,12 @@ impl<T: Transport> FlashWriter<T> {
         tool: &str,
     ) -> Result<Self> {
         let device = identify(&mut live)?;
+        let kb = live.keyboard_mut();
         let mut images: [Vec<u8>; 5] = Default::default();
         for (slot, image) in Slot::ALL.into_iter().zip(&mut images) {
-            *image = live.read_slot(slot)?;
+            *image = kb.verify_flash_slot(slot)?;
         }
+        kb.finish_flash_verification()?;
         let backup = Backup::create(backup_dir, images, &device, created, tool)?;
         backup.verify()?;
         Ok(Self::from_backup(live, backup, None))
@@ -355,7 +357,7 @@ impl<T: Transport> FlashWriter<T> {
         new: &Profile,
         edits: &[Edit],
     ) -> Result<PreparedFlash<'_, T>> {
-        let current = self.check_current(slot)?;
+        let current = self.check_current(slot, false)?;
         let base = parse_slot(slot, &current)?;
         let changes =
             preflight(&base, new.as_bytes(), edits).map_err(|e| Error::Preflight(e.to_string()))?;
@@ -436,7 +438,7 @@ impl<T: Transport> FlashWriter<T> {
         slot: Slot,
         baseline: Option<Backup>,
     ) -> Result<PreparedFlash<'_, T>> {
-        let current = self.check_current(slot)?;
+        let current = self.check_current(slot, baseline.is_some())?;
         let image = exact_image(slot, &current)?;
         self.checkpoint_expected()?;
         Ok(PreparedFlash {
@@ -491,20 +493,21 @@ impl<T: Transport> FlashWriter<T> {
         })
     }
 
-    fn check_current(&mut self, slot: Slot) -> Result<Vec<u8>> {
+    fn check_current(&mut self, slot: Slot, poll_input: bool) -> Result<Vec<u8>> {
         self.live.gate()?;
         if self.recovery_slot.is_some() {
             return Err(Error::Refused(
                 "this session requires explicit recovery first".into(),
             ));
         }
-        let current = self.live.read_slot(slot)?;
-        if current != self.expected[slot.index() as usize] {
-            return Err(Error::SlotChanged {
-                index: slot.index(),
-            });
-        }
-        Ok(current)
+        let index = slot.index();
+        check_slot(
+            self.live.keyboard_mut(),
+            slot,
+            &self.expected[index as usize],
+            Error::SlotChanged { index },
+            poll_input,
+        )
     }
 
     fn rollback_backup(&self) -> &Backup {
@@ -637,7 +640,8 @@ impl<T: Transport> PreparedFlash<'_, T> {
     /// Execute the displayed plan. Only unambiguous failures can lead to another erase.
     pub fn execute(self) -> Result<Written> {
         if self.source.is_none() {
-            self.writer.check_current(self.slot)?;
+            self.writer
+                .check_current(self.slot, self.baseline.is_some())?;
         }
         self.execute_checked()
     }
@@ -680,11 +684,15 @@ impl<T: Transport> PreparedFlash<'_, T> {
                 .map_err(Fail::BeforeErase)
                 .and_then(|permit| {
                     let kb = self.writer.live.keyboard_mut();
-                    if attempt > 1 || recovery || self.baseline.is_some() {
-                        let peers = check_slots(kb, self.slot, &expected, None).peers;
+                    let identity = self.baseline.is_some();
+                    if attempt > 1 || recovery || identity {
+                        let peers = check_slots(kb, self.slot, &expected, None, identity).peers;
                         if !peers.is_empty() {
                             return Err(Fail::Peers(format!("before erase: {}", peers.join("; "))));
                         }
+                    }
+                    if identity {
+                        kb.finish_flash_verification().map_err(Fail::BeforeErase)?;
                     }
                     if recovery && attempt == 1 {
                         match kb.read_slot(self.slot) {
@@ -777,13 +785,15 @@ fn check_slots<T: Transport>(
     target: Slot,
     expected: &[Vec<u8>; 5],
     target_image: Option<&[u8]>,
+    poll_input: bool,
 ) -> SlotChecks {
     let mut checks = SlotChecks::default();
     for slot in Slot::ALL {
         let index = slot.index();
         if slot == target {
             if let Some(image) = target_image {
-                checks.target = check_slot(kb, slot, image, Error::ReadBack { index }, true).err();
+                checks.target =
+                    check_slot(kb, slot, image, Error::ReadBack { index }, poll_input).err();
                 if checks.target.as_ref().is_some_and(transport_lost) {
                     checks.terminal_target = true;
                     break;
@@ -794,7 +804,7 @@ fn check_slots<T: Transport>(
             slot,
             &expected[index as usize],
             Error::OtherSlotChanged { index },
-            target_image.is_some(),
+            poll_input,
         ) {
             checks
                 .peers
@@ -813,14 +823,14 @@ fn check_slot<T: Transport>(
     expected: &[u8],
     mismatch: Error,
     flash_verification: bool,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let actual = if flash_verification {
         kb.verify_flash_slot(slot)?
     } else {
         kb.read_slot(slot)?
     };
     if actual == expected {
-        Ok(())
+        Ok(actual)
     } else {
         Err(mismatch)
     }
@@ -937,9 +947,9 @@ fn write_image<T: Transport>(
             )));
         }
         Err(error) => Some(interrupted(FlashStep::ReadBack, Some(validation), error)),
-        Ok(()) => None,
+        Ok(_) => None,
     };
-    let checks = check_slots(kb, slot, expected_slots, Some(image));
+    let checks = check_slots(kb, slot, expected_slots, Some(image), true);
     let second = checks
         .target
         .map(|error| interrupted(FlashStep::Recheck(slot), Some(validation), error));
@@ -955,14 +965,13 @@ fn write_image<T: Transport>(
             second.expect("terminal target check has an error"),
         ));
     }
-    kb.require_verification_quiet(Duration::from_millis(50))
-        .map_err(|error| {
-            Fail::Stop(interrupted(
-                FlashStep::VerificationQuiet,
-                Some(validation),
-                error,
-            ))
-        })?;
+    kb.finish_flash_verification().map_err(|error| {
+        Fail::Stop(interrupted(
+            FlashStep::VerificationQuiet,
+            Some(validation),
+            error,
+        ))
+    })?;
     if let Some(error) = first.or(second) {
         return Err(Fail::Retry(error));
     }

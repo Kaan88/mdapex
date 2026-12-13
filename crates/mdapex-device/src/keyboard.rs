@@ -218,6 +218,10 @@ impl<T: Transport> Keyboard<T> {
         self.read_slot_impl(slot, true)
     }
 
+    pub(crate) fn finish_flash_verification(&mut self) -> Result<()> {
+        self.require_verification_quiet(Duration::from_millis(50))
+    }
+
     fn read_slot_impl(&mut self, slot: Slot, flash_verification: bool) -> Result<Vec<u8>> {
         let mut image = Vec::with_capacity(IMAGE_LEN);
         for offset in chunk_offsets() {
