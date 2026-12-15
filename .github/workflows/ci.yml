@@ -22,7 +22,15 @@ jobs:
       matrix:
         # Windows talks to the keyboard (hidapi); Linux builds with the mock transport only.
         os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+          github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
+          ((github.ref_type == 'branch' &&
+             (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) ||
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             github.event.pull_request.user.login == 'Kaan88')) &&
+          fromJSON((matrix.os == 'windows-latest' && '["self-hosted","kweb-vm","windows"]' || '["self-hosted","kweb-vm","linux"]')) || matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
