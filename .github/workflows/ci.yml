@@ -23,7 +23,7 @@ jobs:
         # Windows talks to the keyboard (hidapi); Linux builds with the mock transport only.
         os: [windows-latest, ubuntu-latest]
     runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+      ${{ ((matrix.os == 'windows-latest' && vars.KWEB_VM_BUILD_WINDOWS == 'true') || (matrix.os == 'ubuntu-latest' && vars.KWEB_VM_BUILD_LINUX == 'true')) &&
           github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
           ((github.ref_type == 'branch' &&
              (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) ||
